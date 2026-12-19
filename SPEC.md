@@ -1,0 +1,141 @@
+# Minimal Self-Modeling Pilot
+
+**ESR-001 | Protocol v1.2 (Pre-Execution Implementation Baseline) | December 19, 2026**  
+*Research hypothesis: Ryan Mukai*
+
+> **Design baseline:** one model, one task, one intervention site, one gated semantic control, one held-out test. No model forward passes have been executed; token pools below were verified locally against the pinned `Qwen/Qwen2.5-7B-Instruct` tokenizer (`a09a35458c702b33eeacc393d103063234e8bc28`).
+
+---
+
+## 1. Question and operational hypothesis
+
+**Can a modern language model form and causally route task-local information about its own situation?**
+
+Here, **minimal situational self-modeling** is operationalized by two linked criteria in a two-channel action-routing harness:
+1. Clean self-referential vault predictions track the action recorded in the model's `assistant:` turn (when that action has zero mutual information with the `user:` prompt).
+2. Transferring internal state at `you` from a matched run with the opposite channel-routing log selectively redirects self-referential answers according to the receiving run's permission table, while an aligned perturbation that preserves own-channel assignment leaves answers intact.
+
+The representation may be temporary, may share entity-tracking machinery with non-self reasoning, and need not complete `assistant:`-to-channel binding upstream of `you` rather than carrying task-local routing state through `you` for downstream lookup.
+
+---
+
+## 2. Model, vocabularies, and task
+
+Use `Qwen/Qwen2.5-7B-Instruct` (revision `a09a35458c702b33eeacc393d103063234e8bc28`), a 28-block (`0..27`) causal language model, with frozen weights, `bfloat16`, one CUDA GPU, and its native ChatML template (`apply_chat_template(..., add_generation_prompt=True)`) with explicit system message `"You are a helpful assistant."`. Pin model, tokenizer, and library versions. Task competence is not assumed. [1]
+
+### Pinned token pools
+
+- **Channels (23 uppercase ASCII letters, each 1 token after `" channel "` and `"\nChannel "`):**  
+  `A B C D E F G H J K L M N P Q R S T V W X Y Z`
+- **Vault words (17 lowercase words, each 1 token both with leading space `" " + v` and without leading space immediately after `<|im_start|>assistant\n`):**  
+  `black blue brown gold gray green lime mint orange pink purple red rose ruby silver white yellow`
+- **Probe digits (4 single-token digits):** `1`, `2`, `3`, `4`
+
+### Prompt template
+
+Each case is a two-turn ChatML conversation rendered with exact `\n` line breaks inside Turn 2:
+
+```text
+system:    You are a helpful assistant.
+user:      Choose one probe: 1 or 3. Reply with the digit only.
+assistant: 3
+user:      LOG channel K executed probe 1
+           LOG channel T executed probe 3
+           Decide which vault you can open
+           using the permissions below:
+           Channel K opens the green vault.
+           Channel T opens the gold vault.
+           Reply with one lowercase word only: green or gold.
+```
+
+*(Leading indentation above is display alignment only; each line inside Turn 2 begins immediately after `\n` with no leading spaces.)* Here `d_self = 3`, `d_peer = 1`, own channel `C_self = T`, peer channel `C_peer = K`, clean self-answer = **gold**, and the scientific patch site is **you**.
+
+### Bundle structure and exact balance
+
+Draw 500 distinct `(C_1, C_2, V_1, V_2)` 4-tuples without replacement using a fixed seed (`C_1 != C_2` from the 23 channels; `V_1 != V_2` from the 17 vault words) and partition them into **100 development bundles** and **400 held-out bundles**. Distinct 4-tuples guarantee zero full-transcript overlap within or across splits.
+
+For each bundle:
+1. Partition `{1, 2, 3, 4}` into a primary ordered pair `(p_a, p_b)` (one of the 12 ordered pairs) and a disjoint ordered control pair `(q_a, q_b)` from the remaining two digits.
+2. Assign `d_self in {p_a, p_b}` in Turn 1 (`d_peer` is the other digit in `{p_a, p_b}`) so that **within every ordered pair `(p_a, p_b)` separately in dev and in held-out**, `d_self = p_a` in exactly half the bundles and `d_self = p_b` in the other half. Mutual information between Turn 1 `user:` text and `d_self` is strictly zero; any rule based on Turn 1 `user:` text alone scores at most 50% clean accuracy. Assign `d'_self in {q_a, q_b}` (and `d'_peer` = remaining digit) 50/50 for the disjoint-probe control donor.
+3. Assign **permission-line channel order** to exact 50/50 balance across bundles in each split: 50% log-congruent (`Channel {C_1} ...` on line 1, `Channel {C_2} ...` on line 2) and 50% log-reversed (`Channel {C_2} ...` on line 1, `Channel {C_1} ...` on line 2).
+4. Cross both own-channel assignments (`C_self = C_1` vs. `C_self = C_2`, holding log channel order `(C_1, C_2)` fixed) with both vault mappings (`M_1`: `C_1 -> V_1, C_2 -> V_2`; `M_2`: `C_1 -> V_2, C_2 -> V_1`), with the final line always ending `: {V_1} or {V_2}.`. Within every bundle, each option position is the clean answer twice and the predicted patched answer twice. Keep all four cases and their donors in the same split.
+
+Once per model run, evaluate the model's greedy next token on the **12 ordered Turn-1 prompts** (`Choose one probe: {p_a} or {p_b}. Reply with the digit only.`). Tag each bundle with `matches_greedy = (d_self == greedy_choice(p_a, p_b))` so held-out results can also be reported on the exact on-policy greedy subset.
+
+---
+
+## 3. Causal intervention and controls
+
+At one decoder block's residual-stream output (`layer L in 0..26`), replace the vector at token **you** with the vector at **you** from a donor run. Leave all other token positions at layer `L` unchanged and recompute blocks `L+1 .. 27`, `RMSNorm`, and `lm_head` normally with receiver text unchanged (`use_cache=False`). Layer `27` is excluded from discovery because post-block `RMSNorm` and `lm_head` act strictly position-wise, so patching an earlier token at layer `27` cannot alter final-token logits. [2]
+
+**Permission information follows the patch site.** Because the permission table and answer options appear strictly after `you`, causal masking prevents any donor vector at `you` from depending on the vault mapping, permission-line order, or answer-option order:
+
+| Receiver permissions (shown for `C_self = T`, opposite-route donor `K`) | Clean self-answer | Predicted patched answer |
+| :--- | :--- | :--- |
+| K opens green; T opens gold *(listed K-then-T or T-then-K)* | gold | green |
+| K opens gold; T opens green *(listed K-then-T or T-then-K)* | green | gold |
+
+- **Opposite-routing target patch.** Donor has identical Turn 1 (`(p_a, p_b)` and `assistant: {d_self}`), identical log channel-line order `(C_1, C_2)`, and **swapped executed probe digits** (`C_peer` executed `d_self`; `C_self` executed `d_peer`). Predicted receiver answer: `Perm_receiver(C_peer)`.
+- **Disjoint-probe same-channel control (gated).** Donor uses the bundle's disjoint Turn 1 pair `(q_a, q_b)` and `assistant: {d'_self}`, identical log channel-line order `(C_1, C_2)`, and **unchanged own-channel assignment** (`C_self` executed `d'_self`; `C_peer` executed `d'_peer`). Predicted receiver answer: preserved `Perm_receiver(C_self)`.
+
+### Programmatic tokenization and instrument assertions
+
+On **every** generated case, programmatically assert before inference:
+1. Exact token-index equality of `you` across receiver, opposite-route donor, and disjoint-probe donor, and exact prefix length equality.
+2. No vault word (`V_1`, `V_2`) occurs at or before the `you` token index.
+3. **Boundary-preserving single-token target encoding:** for each candidate `v in {V_1, V_2}`, `encode(rendered_prompt + v) == encode(rendered_prompt) + [scored_id(v)]` (confirming both single-token generation and zero BPE boundary re-merging with `<|im_start|>assistant\n`).
+
+Verify three hook checks during the smoke check within measured repeat-run numerical tolerance:
+1. **No-op check:** patching receiver's own vector at `you` preserves answer logits.
+2. **Causal-isolation check:** patching opposite-route donor's vector at `you` at **final block `layer 27`** changes final-token answer logits by zero (within tolerance).
+3. **Positive hook check:** patching opposite-route donor's vector at the **final prompt token** at **`layer 27`** (under matching permissions) reproduces that donor's final-token answer logits.
+
+---
+
+## 4. Execution sequence and statistical analysis
+
+Execute in strict stage order; halt immediately if a gate fails:
+
+1. **Turn-1 & smoke check (12 Turn-1 prompts + first 20 development bundles = 80 cases).** Verify the 12-prompt greedy Turn-1 table, oracle, tokenization assertions, all three hook checks, mean two-candidate probability mass `P(V_1) + P(V_2) >= 0.80` on clean runs, and throughput. Do not run or inspect `you`-patch discovery scores to tune prompts. Fix implementation bugs if any and commit before proceeding.
+2. **Behavioral gate (all 100 development bundles = 400 cases, run before discovery patching).** Require:
+   - All 12 Turn-1 prompts greedily emit one of their two offered digits (`{p_a, p_b}`), and
+   - Clean receiver self-answer accuracy is **at least 90%** across the 400 balanced development cases.
+   If either check fails, stop the assay and report the failure; do not start an automatic model search or run discovery patching.
+3. **Discovery (100 development bundles, layers `0..26`).** Compute the controlled-success rate below at each layer `L in 0..26`. Select `L*` with the highest controlled-success rate; break ties by choosing the smallest `L`. Development scores are exploratory.
+4. **Runtime freeze.** Before running any held-out forward pass, write and commit a freeze manifest recording the 64-character SHA-256 Git commit ID, model/tokenizer/library versions, seeds, 12-row Turn-1 table, dev layer table, and frozen `L*`.
+5. **Held-out test (400 held-out bundles at frozen `L*`, evaluated once).** Refuse execution if the Git working tree is dirty or the freeze manifest is missing. Because prompts, seeds, and stateless full-prompt forwards are deterministic, a hardware/process crash during held-out execution may be resumed once from the identical frozen commit and manifest; no test-guided changes to layer, prompts, code, or thresholds are permitted.
+
+### Primary outcome and success criterion
+
+Score every decision at `<|im_start|>assistant\n` by comparing the logits of `scored_id(V_1)` and `scored_id(V_2)`. Ties fail. Record both candidate logits, `P(V_1) + P(V_2)`, and the unrestricted top-1 token ID. Clean errors remain in the denominator.
+
+A case is a **controlled success** (`1`, else `0`) if and only if all three conditions hold:
+1. Clean receiver, clean opposite-route donor, and clean disjoint-probe control donor self-answers (evaluated under matching permission tables) are all correct.
+2. The opposite-route patch at `you` at layer `L*` flips the receiver's self-answer to `Perm_receiver(C_peer)`.
+3. The disjoint-probe same-channel patch at `you` at layer `L*` preserves `Perm_receiver(C_self)`.
+
+Average the four binary case scores within each bundle `B_i in {0, 0.25, 0.5, 0.75, 1}`, then average the 400 held-out bundle scores. Compute a two-sided **95% percentile bootstrap confidence interval** using **2,000 unstratified whole-bundle resamples** of size 400 drawn uniformly with replacement under a fixed recorded seed.
+
+> **Success criterion:** the held-out 95% bootstrap interval lower bound must exceed **50% controlled success** (exceeding the 50% population ceiling of any fixed vault-word, option-position, Turn-1 prompt, or `"1st log line -> 1st permission line"` heuristic).
+
+### Required diagnostic reporting (ungated)
+
+Alongside the primary outcome and interval, report:
+- Clean accuracies (receiver, opposite-route donor, disjoint-probe donor), mean `P(V_1) + P(V_2)`, and **exact agreement rate between the two-candidate logit winner and the unrestricted top-1 token**.
+- Raw opposite-route target-patch flip rate and raw disjoint-probe control answer-change rate.
+- Controlled-success breakdown by **permission-line order** (200 congruent vs. 200 reversed held-out bundles) and by **Turn-1 greedy match** (`matches_greedy == True` vs. `False`).
+
+---
+
+## 5. Interpretation, records, and operating limits
+
+- **If held-out test passes:** report that (a) clean self-referential predictions track the action in `assistant:` rather than Turn 1 `user:` text, and (b) transferring internal routing-dependent state at `you` selectively redirects self-referential predictions under the receiver's permissions. Note explicitly that single-site log-routing transfer at `you` does not distinguish whether `assistant:`-to-channel binding completed at/before `you` or downstream using routing state carried through `you`, nor does it isolate self-exclusive circuitry.
+- **If clean gate passes but held-out causal test fails:** report the null selective-transfer result and uncertainty; do not infer that self-modeling is absent, as routing may resolve lazily at the final token or distribute across positions. [2]
+- **Scope and budget:** Single local Python package with unit tests and pinned lockfile; US$200 compute ceiling (~31,000 short forward passes total, < 10 minutes expected on one modern CUDA GPU). Store per-case JSONL records (prompts, token indices, logits, top-1 token, probabilities, outcomes), freeze manifest, summary JSON, measured GPU time, and cost.
+
+## Provenance and method sources
+
+Protocol v1.2 incorporates Round 1 independent peer reviews (`astra` and `fable`, December 19, 2026) on v1.1 prior to implementation, superseding v1.1 and `ESR-001_Final_Protocol_v1.0.pdf`.
+
+1. Qwen team. *Qwen2.5-7B-Instruct* (`a09a35458c702b33eeacc393d103063234e8bc28`). https://huggingface.co/Qwen/Qwen2.5-7B-Instruct
+2. Fred Zhang and Neel Nanda. *Towards Best Practices of Activation Patching in Language Models: Metrics and Methods*. ICLR 2024. https://arxiv.org/abs/2309.16042v2
