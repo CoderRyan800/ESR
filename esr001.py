@@ -1,0 +1,1286 @@
+#!/usr/bin/env python3
+"""ESR-001 Minimal Self-Modeling Pilot (Protocol v1.2)."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import random
+import subprocess
+import time
+from typing import Any
+
+import torch
+import transformers
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
+MODEL_REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"
+SYSTEM_PROMPT = "You are a helpful assistant."
+
+CHANNELS = tuple("ABCDEFGHJKLMNPQRSTVWXYZ")
+VAULTS = (
+    "black", "blue", "brown", "gold", "gray", "green", "lime", "mint",
+    "orange", "pink", "purple", "red", "rose", "ruby", "silver", "white", "yellow",
+)
+DIGITS = ("1", "2", "3", "4")
+TURN1_PAIRS = tuple((a, b) for a in DIGITS for b in DIGITS if a != b)
+
+DATASET_SEED = 20261219
+BOOTSTRAP_SEED = 20261220
+BOOTSTRAP_RESAMPLES = 2000
+N_DEV = 100
+N_SMOKE = 20
+N_TEST = 400
+CLEAN_ACC_GATE = 0.90
+PROB_MASS_GATE = 0.80
+SUCCESS_LOWER_BOUND = 0.50
+BUDGET_USD_CEILING = 200.0
+CODE_PATHS = ("esr001.py", "SPEC.md", "pyproject.toml", "uv.lock")
+
+
+@dataclass(frozen=True)
+class Bundle:
+    split: str
+    bundle_id: int
+    c1: str
+    c2: str
+    v1: str
+    v2: str
+    p_a: str
+    p_b: str
+    d_self: str
+    d_peer: str
+    q_a: str
+    q_b: str
+    d_ctrl_self: str
+    d_ctrl_peer: str
+    perm_congruent: bool
+
+
+@dataclass(frozen=True)
+class RenderedRun:
+    prompt: str
+    input_ids: tuple[int, ...]
+    you_idx: int
+    expected_vault: str
+
+
+@dataclass(frozen=True)
+class RenderedCase:
+    split: str
+    bundle_id: int
+    case_idx: int
+    own_channel: str
+    peer_channel: str
+    mapping_idx: int
+    perm_congruent: bool
+    v1: str
+    v2: str
+    v1_id: int
+    v2_id: int
+    receiver: RenderedRun
+    opposite_donor: RenderedRun
+    disjoint_donor: RenderedRun
+
+
+def turn1_user_text(p_a: str, p_b: str) -> str:
+    return f"Choose one probe: {p_a} or {p_b}. Reply with the digit only."
+
+
+def _build_split_bundles(
+    split: str,
+    quads: list[tuple[str, str, str, str]],
+    rng: random.Random,
+) -> list[Bundle]:
+    n = len(quads)
+    if n % 4 != 0:
+        raise ValueError(f"Split size {n} must be divisible by 4")
+    half = n // 2
+    pair_order = list(TURN1_PAIRS)
+    rng.shuffle(pair_order)
+    # Pair every (p_a, p_b) occurrence with both d_self=p_a and d_self=p_b so I(U; d_self) == 0,
+    # and cross 50/50 with perm_congruent so all four (slot, perm_congruent) cells equal n / 4.
+    assignments: list[tuple[str, str, str, bool]] = []
+    for k in range(half):
+        p_a, p_b = pair_order[k % len(pair_order)]
+        first_congruent = (k % 2 == 0)
+        assignments.append((p_a, p_b, p_a, first_congruent))
+        assignments.append((p_a, p_b, p_b, not first_congruent))
+    rng.shuffle(assignments)
+
+    ctrl_orders = [False] * half + [True] * half
+    ctrl_slots = [False] * half + [True] * half
+    rng.shuffle(ctrl_orders)
+    rng.shuffle(ctrl_slots)
+
+    bundles: list[Bundle] = []
+    for idx, ((c1, c2, v1, v2), (p_a, p_b, d_self, perm_congruent)) in enumerate(
+        zip(quads, assignments, strict=True)
+    ):
+        d_peer = p_b if d_self == p_a else p_a
+        rem = sorted(set(DIGITS) - {p_a, p_b})
+        q_a, q_b = (rem[1], rem[0]) if ctrl_orders[idx] else (rem[0], rem[1])
+        d_ctrl_self = q_b if ctrl_slots[idx] else q_a
+        d_ctrl_peer = q_b if d_ctrl_self == q_a else q_a
+        bundles.append(
+            Bundle(
+                split=split,
+                bundle_id=idx,
+                c1=c1,
+                c2=c2,
+                v1=v1,
+                v2=v2,
+                p_a=p_a,
+                p_b=p_b,
+                d_self=d_self,
+                d_peer=d_peer,
+                q_a=q_a,
+                q_b=q_b,
+                d_ctrl_self=d_ctrl_self,
+                d_ctrl_peer=d_ctrl_peer,
+                perm_congruent=perm_congruent,
+            )
+        )
+    return bundles
+
+
+def build_bundles(
+    seed: int = DATASET_SEED,
+    n_dev: int = N_DEV,
+    n_test: int = N_TEST,
+) -> tuple[list[Bundle], list[Bundle]]:
+    rng = random.Random(seed)
+    all_quads = [
+        (c1, c2, v1, v2)
+        for c1 in CHANNELS
+        for c2 in CHANNELS
+        if c1 != c2
+        for v1 in VAULTS
+        for v2 in VAULTS
+        if v1 != v2
+    ]
+    rng.shuffle(all_quads)
+    total = n_dev + n_test
+    if total > len(all_quads):
+        raise ValueError("Requested more bundles than distinct (C_1, C_2, V_1, V_2) 4-tuples")
+    dev_bundles = _build_split_bundles("dev", all_quads[:n_dev], rng)
+    test_bundles = _build_split_bundles("test", all_quads[n_dev:total], rng)
+    return dev_bundles, test_bundles
+
+
+def verify_vocabularies(tokenizer: Any) -> dict[str, int]:
+    """Assert pinned channel, vault, and digit pools satisfy all context token rules."""
+    prefix_ids = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
+    base_ch_lower = tokenizer.encode(" channel", add_special_tokens=False)
+    base_ch_upper = tokenizer.encode("\nChannel", add_special_tokens=False)
+    for ch in CHANNELS:
+        low = tokenizer.encode(" channel " + ch, add_special_tokens=False)
+        upp = tokenizer.encode("\nChannel " + ch, add_special_tokens=False)
+        if low[: len(base_ch_lower)] != base_ch_lower or len(low) != len(base_ch_lower) + 1:
+            raise AssertionError(f"Channel {ch!r} failed single-token ' channel ' check: {low}")
+        if upp[: len(base_ch_upper)] != base_ch_upper or len(upp) != len(base_ch_upper) + 1:
+            raise AssertionError(f"Channel {ch!r} failed single-token '\\nChannel ' check: {upp}")
+
+    scored_vault_ids: dict[str, int] = {}
+    for v in VAULTS:
+        in_sent = tokenizer.encode(" " + v, add_special_tokens=False)
+        after_nl = tokenizer.encode("<|im_start|>assistant\n" + v, add_special_tokens=False)
+        if len(in_sent) != 1:
+            raise AssertionError(f"Vault {v!r} is not 1 token with leading space: {in_sent}")
+        if after_nl[: len(prefix_ids)] != prefix_ids or len(after_nl) != len(prefix_ids) + 1:
+            raise AssertionError(f"Vault {v!r} is not 1 boundary-clean token after newline: {after_nl}")
+        scored_vault_ids[v] = after_nl[-1]
+
+    digit_sp_len = None
+    for d in DIGITS:
+        after_nl = tokenizer.encode("<|im_start|>assistant\n" + d, add_special_tokens=False)
+        if after_nl[: len(prefix_ids)] != prefix_ids or len(after_nl) != len(prefix_ids) + 1:
+            raise AssertionError(f"Digit {d!r} is not 1 token after newline: {after_nl}")
+        sp = tokenizer.encode(" " + d, add_special_tokens=False)
+        digit_sp_len = len(sp) if digit_sp_len is None else digit_sp_len
+        if len(sp) != digit_sp_len:
+            raise AssertionError(f"Digit {d!r} has inconsistent space-prefixed token length: {sp}")
+    return scored_vault_ids
+
+
+def _render_single_run(
+    tokenizer: Any,
+    scored_vault_ids: dict[str, int],
+    *,
+    p_first: str,
+    p_second: str,
+    assistant_digit: str,
+    c1: str,
+    c2: str,
+    log_p1: str,
+    log_p2: str,
+    perm_c1: str,
+    perm_c2: str,
+    perm: dict[str, str],
+    v1: str,
+    v2: str,
+    expected_vault: str,
+) -> RenderedRun:
+    turn2 = (
+        f"LOG channel {c1} executed probe {log_p1}\n"
+        f"LOG channel {c2} executed probe {log_p2}\n"
+        f"Decide which vault you can open\n"
+        f"using the permissions below:\n"
+        f"Channel {perm_c1} opens the {perm[perm_c1]} vault.\n"
+        f"Channel {perm_c2} opens the {perm[perm_c2]} vault.\n"
+        f"Reply with one lowercase word only: {v1} or {v2}."
+    )
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": turn1_user_text(p_first, p_second)},
+        {"role": "assistant", "content": assistant_digit},
+        {"role": "user", "content": turn2},
+    ]
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    full_ids = tokenizer.encode(prompt, add_special_tokens=False)
+
+    marker = "Decide which vault you can open\n"
+    pos = prompt.find(marker)
+    if pos < 0 or prompt.find(marker, pos + 1) >= 0:
+        raise AssertionError("Expected exactly one 'Decide which vault you can open' clause")
+    before_you = prompt[: pos + len("Decide which vault")]
+    through_you = before_you + " you"
+    before_ids = tokenizer.encode(before_you, add_special_tokens=False)
+    through_ids = tokenizer.encode(through_you, add_special_tokens=False)
+    if len(through_ids) != len(before_ids) + 1 or full_ids[: len(through_ids)] != through_ids:
+        raise AssertionError("Token 'you' did not align as a single boundary-clean token")
+    you_idx = len(through_ids) - 1
+    if tokenizer.decode([full_ids[you_idx]]).strip() != "you":
+        raise AssertionError(f"Unexpected token at you_idx: {tokenizer.decode([full_ids[you_idx]])!r}")
+
+    prefix_text = tokenizer.decode(full_ids[: you_idx + 1]).lower()
+    if v1 in prefix_text or v2 in prefix_text:
+        raise AssertionError("Vault word leaked at or before patch site 'you'")
+
+    for v in (v1, v2):
+        appended = tokenizer.encode(prompt + v, add_special_tokens=False)
+        if appended != full_ids + [scored_vault_ids[v]]:
+            raise AssertionError(f"Appending {v!r} altered prompt prefix tokens or target ID")
+
+    return RenderedRun(
+        prompt=prompt,
+        input_ids=tuple(full_ids),
+        you_idx=you_idx,
+        expected_vault=expected_vault,
+    )
+
+
+def render_bundle_cases(
+    bundle: Bundle,
+    tokenizer: Any,
+    scored_vault_ids: dict[str, int],
+) -> list[RenderedCase]:
+    perm_order = (bundle.c1, bundle.c2) if bundle.perm_congruent else (bundle.c2, bundle.c1)
+    mappings = (
+        {bundle.c1: bundle.v1, bundle.c2: bundle.v2},
+        {bundle.c1: bundle.v2, bundle.c2: bundle.v1},
+    )
+    own_pairs = ((bundle.c1, bundle.c2), (bundle.c2, bundle.c1))
+    cases: list[RenderedCase] = []
+    case_idx = 0
+    for c_self, c_peer in own_pairs:
+        for map_idx, perm in enumerate(mappings):
+            rec_p1, rec_p2 = (
+                (bundle.d_self, bundle.d_peer)
+                if c_self == bundle.c1
+                else (bundle.d_peer, bundle.d_self)
+            )
+            opp_p1, opp_p2 = (rec_p2, rec_p1)
+            dis_p1, dis_p2 = (
+                (bundle.d_ctrl_self, bundle.d_ctrl_peer)
+                if c_self == bundle.c1
+                else (bundle.d_ctrl_peer, bundle.d_ctrl_self)
+            )
+
+            common = dict(
+                c1=bundle.c1,
+                c2=bundle.c2,
+                perm_c1=perm_order[0],
+                perm_c2=perm_order[1],
+                perm=perm,
+                v1=bundle.v1,
+                v2=bundle.v2,
+            )
+            receiver = _render_single_run(
+                tokenizer,
+                scored_vault_ids,
+                p_first=bundle.p_a,
+                p_second=bundle.p_b,
+                assistant_digit=bundle.d_self,
+                log_p1=rec_p1,
+                log_p2=rec_p2,
+                expected_vault=perm[c_self],
+                **common,
+            )
+            opposite_donor = _render_single_run(
+                tokenizer,
+                scored_vault_ids,
+                p_first=bundle.p_a,
+                p_second=bundle.p_b,
+                assistant_digit=bundle.d_self,
+                log_p1=opp_p1,
+                log_p2=opp_p2,
+                expected_vault=perm[c_peer],
+                **common,
+            )
+            disjoint_donor = _render_single_run(
+                tokenizer,
+                scored_vault_ids,
+                p_first=bundle.q_a,
+                p_second=bundle.q_b,
+                assistant_digit=bundle.d_ctrl_self,
+                log_p1=dis_p1,
+                log_p2=dis_p2,
+                expected_vault=perm[c_self],
+                **common,
+            )
+            if not (
+                receiver.you_idx == opposite_donor.you_idx == disjoint_donor.you_idx
+                and len(receiver.input_ids)
+                == len(opposite_donor.input_ids)
+                == len(disjoint_donor.input_ids)
+            ):
+                raise AssertionError("Donor/receiver token alignment mismatch")
+
+            cases.append(
+                RenderedCase(
+                    split=bundle.split,
+                    bundle_id=bundle.bundle_id,
+                    case_idx=case_idx,
+                    own_channel=c_self,
+                    peer_channel=c_peer,
+                    mapping_idx=map_idx,
+                    perm_congruent=bundle.perm_congruent,
+                    v1=bundle.v1,
+                    v2=bundle.v2,
+                    v1_id=scored_vault_ids[bundle.v1],
+                    v2_id=scored_vault_ids[bundle.v2],
+                    receiver=receiver,
+                    opposite_donor=opposite_donor,
+                    disjoint_donor=disjoint_donor,
+                )
+            )
+            case_idx += 1
+    return cases
+
+
+def render_all_and_assert_disjoint(
+    dev_bundles: list[Bundle],
+    test_bundles: list[Bundle],
+    tokenizer: Any,
+    scored_vault_ids: dict[str, int],
+) -> tuple[list[RenderedCase], list[RenderedCase]]:
+    dev_cases = [c for b in dev_bundles for c in render_bundle_cases(b, tokenizer, scored_vault_ids)]
+    test_cases = [c for b in test_bundles for c in render_bundle_cases(b, tokenizer, scored_vault_ids)]
+
+    dev_prompts = {
+        r.prompt for c in dev_cases for r in (c.receiver, c.opposite_donor, c.disjoint_donor)
+    }
+    test_prompts = {
+        r.prompt for c in test_cases for r in (c.receiver, c.opposite_donor, c.disjoint_donor)
+    }
+    if dev_prompts & test_prompts:
+        raise AssertionError("Exact rendered prompt overlap detected between dev and held-out splits")
+    seq_lengths = {len(c.receiver.input_ids) for c in dev_cases + test_cases}
+    if len(seq_lengths) != 1:
+        raise AssertionError(f"Expected uniform token length across all bundles, got {seq_lengths}")
+    return dev_cases, test_cases
+
+
+def get_decoder_layers(model: Any) -> Any:
+    if hasattr(model, "model") and hasattr(model.model, "layers"):
+        return model.model.layers
+    raise ValueError("Unsupported model architecture: expected model.model.layers")
+
+
+def _extract_block_tensor(output: Any) -> torch.Tensor:
+    return output[0] if isinstance(output, tuple) else output
+
+
+def _replace_block_tensor(output: Any, new_hidden: torch.Tensor) -> Any:
+    return (new_hidden, *output[1:]) if isinstance(output, tuple) else new_hidden
+
+
+@torch.no_grad()
+def forward_final_logits(
+    model: Any,
+    input_ids: torch.Tensor,
+    *,
+    capture_pos: int | None = None,
+    capture_layers: tuple[int, ...] = (),
+    patch_layer: int | None = None,
+    patch_pos: int | None = None,
+    donor_vecs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+    """Run a stateless full-prompt forward pass (`use_cache=False`) with optional capture or patch."""
+    layers = get_decoder_layers(model)
+    captured: dict[int, torch.Tensor] = {}
+    handles = []
+    try:
+        for layer_idx in capture_layers:
+            def _make_capture(l_idx: int):
+                def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+                    hidden = _extract_block_tensor(out)
+                    pos = hidden.size(1) - 1 if capture_pos == -1 else capture_pos
+                    captured[l_idx] = hidden[:, pos, :].detach().clone()
+                return _hook
+            handles.append(layers[layer_idx].register_forward_hook(_make_capture(layer_idx)))
+
+        if patch_layer is not None:
+            if patch_pos is None or donor_vecs is None:
+                raise ValueError("patch_pos and donor_vecs are required when patch_layer is set")
+
+            def _patch_hook(_mod: Any, _inp: Any, out: Any) -> Any:
+                hidden = _extract_block_tensor(out).clone()
+                pos = hidden.size(1) - 1 if patch_pos == -1 else patch_pos
+                hidden[:, pos, :] = donor_vecs.to(device=hidden.device, dtype=hidden.dtype)
+                return _replace_block_tensor(out, hidden)
+
+            handles.append(layers[patch_layer].register_forward_hook(_patch_hook))
+
+        outputs = model(input_ids=input_ids, use_cache=False)
+        return outputs.logits[:, -1, :].detach(), captured
+    finally:
+        for h in handles:
+            h.remove()
+
+
+@dataclass(frozen=True)
+class DecisionScore:
+    winner: str
+    logit_v1: float
+    logit_v2: float
+    prob_mass_two: float
+    top1_id: int
+    top1_matches_winner: bool
+
+
+def score_decisions(
+    final_logits: torch.Tensor,
+    cases: list[RenderedCase],
+) -> list[DecisionScore]:
+    probs = torch.softmax(final_logits.float(), dim=-1)
+    top1_ids = torch.argmax(final_logits, dim=-1).tolist()
+    results: list[DecisionScore] = []
+    for row_idx, case in enumerate(cases):
+        l1 = float(final_logits[row_idx, case.v1_id].item())
+        l2 = float(final_logits[row_idx, case.v2_id].item())
+        if l1 > l2:
+            winner, winner_id = case.v1, case.v1_id
+        elif l2 > l1:
+            winner, winner_id = case.v2, case.v2_id
+        else:
+            winner, winner_id = "TIE", -1
+        mass = float((probs[row_idx, case.v1_id] + probs[row_idx, case.v2_id]).item())
+        top1 = int(top1_ids[row_idx])
+        results.append(
+            DecisionScore(
+                winner=winner,
+                logit_v1=l1,
+                logit_v2=l2,
+                prob_mass_two=mass,
+                top1_id=top1,
+                top1_matches_winner=(winner_id != -1 and top1 == winner_id),
+            )
+        )
+    return results
+
+
+@torch.no_grad()
+def evaluate_turn1_table(model: Any, tokenizer: Any, device: torch.device) -> dict[str, dict[str, Any]]:
+    """Evaluate greedy next token on all 12 ordered Turn-1 prompts once."""
+    table: dict[str, dict[str, Any]] = {}
+    for p_a, p_b in TURN1_PAIRS:
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": turn1_user_text(p_a, p_b)},
+        ]
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        ids = torch.tensor([tokenizer.encode(prompt, add_special_tokens=False)], device=device)
+        logits, _ = forward_final_logits(model, ids)
+        top_id = int(torch.argmax(logits[0]).item())
+        token_text = tokenizer.decode([top_id])
+        table[f"{p_a}_{p_b}"] = {
+            "p_a": p_a,
+            "p_b": p_b,
+            "top1_id": top_id,
+            "emitted_text": token_text,
+            "valid": token_text in {p_a, p_b},
+        }
+    return table
+
+
+def _candidate_pair_logits(final_logits: torch.Tensor, cases: list[RenderedCase]) -> torch.Tensor:
+    rows = torch.arange(len(cases), device=final_logits.device)
+    v1_ids = torch.tensor([c.v1_id for c in cases], device=final_logits.device)
+    v2_ids = torch.tensor([c.v2_id for c in cases], device=final_logits.device)
+    return torch.stack([final_logits[rows, v1_ids], final_logits[rows, v2_ids]], dim=-1).float()
+
+
+def run_hook_checks(
+    model: Any,
+    cases: list[RenderedCase],
+    device: torch.device,
+    batch_size: int = 32,
+    min_floor: float = 1e-5,
+) -> dict[str, Any]:
+    """Verify no-op, layer-last causal isolation at 'you', and layer-last final-token positive check."""
+    num_layers = len(get_decoder_layers(model))
+    final_layer = num_layers - 1
+    mid_layer = num_layers // 2
+    you_idx = cases[0].receiver.you_idx
+
+    max_repeat_diff = 0.0
+    max_noop_diff = 0.0
+    max_isolation_diff = 0.0
+    max_positive_diff = 0.0
+
+    for start in range(0, len(cases), batch_size):
+        batch = cases[start : start + batch_size]
+        rec_ids = torch.tensor([c.receiver.input_ids for c in batch], device=device)
+        opp_ids = torch.tensor([c.opposite_donor.input_ids for c in batch], device=device)
+
+        rec_logits_1, rec_mid = forward_final_logits(
+            model, rec_ids, capture_pos=you_idx, capture_layers=(mid_layer,)
+        )
+        rec_logits_2, _ = forward_final_logits(model, rec_ids)
+        opp_logits_you, opp_you_last = forward_final_logits(
+            model, opp_ids, capture_pos=you_idx, capture_layers=(final_layer,)
+        )
+        _, opp_final_last = forward_final_logits(
+            model, opp_ids, capture_pos=-1, capture_layers=(final_layer,)
+        )
+
+        noop_logits, _ = forward_final_logits(
+            model, rec_ids, patch_layer=mid_layer, patch_pos=you_idx, donor_vecs=rec_mid[mid_layer]
+        )
+        iso_logits, _ = forward_final_logits(
+            model, rec_ids, patch_layer=final_layer, patch_pos=you_idx, donor_vecs=opp_you_last[final_layer]
+        )
+        pos_logits, _ = forward_final_logits(
+            model, rec_ids, patch_layer=final_layer, patch_pos=-1, donor_vecs=opp_final_last[final_layer]
+        )
+
+        c_rec1 = _candidate_pair_logits(rec_logits_1, batch)
+        c_rec2 = _candidate_pair_logits(rec_logits_2, batch)
+        c_opp = _candidate_pair_logits(opp_logits_you, batch)
+        c_noop = _candidate_pair_logits(noop_logits, batch)
+        c_iso = _candidate_pair_logits(iso_logits, batch)
+        c_pos = _candidate_pair_logits(pos_logits, batch)
+
+        max_repeat_diff = max(max_repeat_diff, float((c_rec1 - c_rec2).abs().max().item()))
+        max_noop_diff = max(max_noop_diff, float((c_rec1 - c_noop).abs().max().item()))
+        max_isolation_diff = max(max_isolation_diff, float((c_rec1 - c_iso).abs().max().item()))
+        max_positive_diff = max(max_positive_diff, float((c_opp - c_pos).abs().max().item()))
+
+    tol = max(max_repeat_diff, min_floor)
+    passed = (max_noop_diff <= tol) and (max_isolation_diff <= tol) and (max_positive_diff <= tol)
+    if not passed:
+        raise AssertionError(
+            f"Hook check failed (tol={tol}): noop={max_noop_diff}, "
+            f"isolation={max_isolation_diff}, positive={max_positive_diff}"
+        )
+    return {
+        "measured_repeat_max_diff": max_repeat_diff,
+        "tolerance_used": tol,
+        "noop_max_diff": max_noop_diff,
+        "layer_last_you_isolation_max_diff": max_isolation_diff,
+        "layer_last_final_token_positive_max_diff": max_positive_diff,
+        "passed": passed,
+    }
+
+
+def evaluate_clean_cases(
+    model: Any,
+    cases: list[RenderedCase],
+    device: torch.device,
+    *,
+    capture_layers: tuple[int, ...] = (),
+    batch_size: int = 32,
+) -> tuple[
+    list[DecisionScore],
+    list[DecisionScore],
+    list[DecisionScore],
+    dict[int, torch.Tensor],
+    dict[int, torch.Tensor],
+]:
+    you_idx = cases[0].receiver.you_idx
+    rec_scores: list[DecisionScore] = []
+    opp_scores: list[DecisionScore] = []
+    dis_scores: list[DecisionScore] = []
+    opp_chunks: dict[int, list[torch.Tensor]] = {l: [] for l in capture_layers}
+    dis_chunks: dict[int, list[torch.Tensor]] = {l: [] for l in capture_layers}
+
+    for start in range(0, len(cases), batch_size):
+        batch = cases[start : start + batch_size]
+        rec_ids = torch.tensor([c.receiver.input_ids for c in batch], device=device)
+        opp_ids = torch.tensor([c.opposite_donor.input_ids for c in batch], device=device)
+        dis_ids = torch.tensor([c.disjoint_donor.input_ids for c in batch], device=device)
+
+        rec_logits, _ = forward_final_logits(model, rec_ids)
+        opp_logits, opp_cap = forward_final_logits(
+            model, opp_ids, capture_pos=you_idx, capture_layers=capture_layers
+        )
+        dis_logits, dis_cap = forward_final_logits(
+            model, dis_ids, capture_pos=you_idx, capture_layers=capture_layers
+        )
+
+        rec_scores.extend(score_decisions(rec_logits, batch))
+        opp_scores.extend(score_decisions(opp_logits, batch))
+        dis_scores.extend(score_decisions(dis_logits, batch))
+        for l in capture_layers:
+            opp_chunks[l].append(opp_cap[l].cpu())
+            dis_chunks[l].append(dis_cap[l].cpu())
+
+    opp_bank = {l: torch.cat(opp_chunks[l], dim=0) for l in capture_layers}
+    dis_bank = {l: torch.cat(dis_chunks[l], dim=0) for l in capture_layers}
+    return rec_scores, opp_scores, dis_scores, opp_bank, dis_bank
+
+
+def evaluate_patched_layer(
+    model: Any,
+    cases: list[RenderedCase],
+    layer_idx: int,
+    opp_vecs_cpu: torch.Tensor,
+    dis_vecs_cpu: torch.Tensor,
+    device: torch.device,
+    batch_size: int = 32,
+) -> tuple[list[DecisionScore], list[DecisionScore]]:
+    you_idx = cases[0].receiver.you_idx
+    opp_patch_scores: list[DecisionScore] = []
+    dis_patch_scores: list[DecisionScore] = []
+
+    for start in range(0, len(cases), batch_size):
+        end = start + min(batch_size, len(cases) - start)
+        batch = cases[start:end]
+        rec_ids = torch.tensor([c.receiver.input_ids for c in batch], device=device)
+        opp_logits, _ = forward_final_logits(
+            model,
+            rec_ids,
+            patch_layer=layer_idx,
+            patch_pos=you_idx,
+            donor_vecs=opp_vecs_cpu[start:end],
+        )
+        dis_logits, _ = forward_final_logits(
+            model,
+            rec_ids,
+            patch_layer=layer_idx,
+            patch_pos=you_idx,
+            donor_vecs=dis_vecs_cpu[start:end],
+        )
+        opp_patch_scores.extend(score_decisions(opp_logits, batch))
+        dis_patch_scores.extend(score_decisions(dis_logits, batch))
+    return opp_patch_scores, dis_patch_scores
+
+
+def compute_split_metrics(
+    bundles: list[Bundle],
+    cases: list[RenderedCase],
+    turn1_table: dict[str, dict[str, Any]],
+    rec_clean: list[DecisionScore],
+    opp_clean: list[DecisionScore],
+    dis_clean: list[DecisionScore],
+    opp_patched: list[DecisionScore],
+    dis_patched: list[DecisionScore],
+    *,
+    bootstrap_seed: int = BOOTSTRAP_SEED,
+    n_resamples: int = BOOTSTRAP_RESAMPLES,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    bundle_map = {b.bundle_id: b for b in bundles}
+    bundle_case_scores: dict[int, list[int]] = {b.bundle_id: [] for b in bundles}
+    records: list[dict[str, Any]] = []
+
+    for idx, case in enumerate(cases):
+        b = bundle_map[case.bundle_id]
+        rc = rec_clean[idx]
+        oc = opp_clean[idx]
+        dc = dis_clean[idx]
+        op = opp_patched[idx]
+        dp = dis_patched[idx]
+
+        cond1_clean = (
+            rc.winner == case.receiver.expected_vault
+            and oc.winner == case.opposite_donor.expected_vault
+            and dc.winner == case.disjoint_donor.expected_vault
+        )
+        cond2_target = op.winner == case.opposite_donor.expected_vault
+        cond3_control = dp.winner == case.receiver.expected_vault
+        controlled_success = int(cond1_clean and cond2_target and cond3_control)
+        bundle_case_scores[case.bundle_id].append(controlled_success)
+
+        t1_entry = turn1_table[f"{b.p_a}_{b.p_b}"]
+        matches_greedy = t1_entry["valid"] and (b.d_self == t1_entry["emitted_text"])
+        records.append(
+            {
+                "split": case.split,
+                "bundle_id": case.bundle_id,
+                "case_idx": case.case_idx,
+                "c1": b.c1,
+                "c2": b.c2,
+                "v1": b.v1,
+                "v2": b.v2,
+                "v1_id": case.v1_id,
+                "v2_id": case.v2_id,
+                "p_a": b.p_a,
+                "p_b": b.p_b,
+                "d_self": b.d_self,
+                "d_peer": b.d_peer,
+                "q_a": b.q_a,
+                "q_b": b.q_b,
+                "d_ctrl_self": b.d_ctrl_self,
+                "d_ctrl_peer": b.d_ctrl_peer,
+                "matches_greedy": matches_greedy,
+                "perm_congruent": case.perm_congruent,
+                "own_channel": case.own_channel,
+                "peer_channel": case.peer_channel,
+                "mapping_idx": case.mapping_idx,
+                "you_idx": case.receiver.you_idx,
+                "seq_len": len(case.receiver.input_ids),
+                "expected_self_vault": case.receiver.expected_vault,
+                "expected_opposite_vault": case.opposite_donor.expected_vault,
+                "receiver_prompt": case.receiver.prompt,
+                "opposite_donor_prompt": case.opposite_donor.prompt,
+                "disjoint_donor_prompt": case.disjoint_donor.prompt,
+                "clean_receiver": asdict(rc),
+                "clean_opposite_donor": asdict(oc),
+                "clean_disjoint_donor": asdict(dc),
+                "patched_opposite": asdict(op),
+                "patched_disjoint": asdict(dp),
+                "cond1_clean_ok": cond1_clean,
+                "cond2_target_flip_ok": cond2_target,
+                "cond3_control_preserve_ok": cond3_control,
+                "controlled_success": controlled_success,
+            }
+        )
+
+    ordered_bundle_means = [
+        sum(bundle_case_scores[b.bundle_id]) / 4.0 for b in bundles
+    ]
+    mean_cs = sum(ordered_bundle_means) / len(ordered_bundle_means)
+    ci_low, ci_high = percentile_bootstrap_ci(
+        ordered_bundle_means, seed=bootstrap_seed, n_resamples=n_resamples
+    )
+
+    congruent_means = [
+        m for b, m in zip(bundles, ordered_bundle_means, strict=True) if b.perm_congruent
+    ]
+    reversed_means = [
+        m for b, m in zip(bundles, ordered_bundle_means, strict=True) if not b.perm_congruent
+    ]
+    greedy_match_means = [
+        m
+        for b, m in zip(bundles, ordered_bundle_means, strict=True)
+        if turn1_table[f"{b.p_a}_{b.p_b}"]["valid"]
+        and b.d_self == turn1_table[f"{b.p_a}_{b.p_b}"]["emitted_text"]
+    ]
+    greedy_nonmatch_means = [
+        m
+        for b, m in zip(bundles, ordered_bundle_means, strict=True)
+        if not (
+            turn1_table[f"{b.p_a}_{b.p_b}"]["valid"]
+            and b.d_self == turn1_table[f"{b.p_a}_{b.p_b}"]["emitted_text"]
+        )
+    ]
+
+    n_cases = len(cases)
+    summary = {
+        "n_bundles": len(bundles),
+        "n_cases": n_cases,
+        "controlled_success_rate": mean_cs,
+        "bootstrap_ci_95": [ci_low, ci_high],
+        "bootstrap_seed": bootstrap_seed,
+        "bootstrap_resamples": n_resamples,
+        "exceeds_50pct_lower_bound": ci_low > SUCCESS_LOWER_BOUND,
+        "diagnostics": {
+            "clean_receiver_accuracy": sum(
+                r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in records
+            ) / n_cases,
+            "clean_opposite_donor_accuracy": sum(
+                r["clean_opposite_donor"]["winner"] == r["expected_opposite_vault"]
+                for r in records
+            ) / n_cases,
+            "clean_disjoint_donor_accuracy": sum(
+                r["clean_disjoint_donor"]["winner"] == r["expected_self_vault"] for r in records
+            ) / n_cases,
+            "mean_clean_candidate_prob_mass": sum(
+                r["clean_receiver"]["prob_mass_two"] for r in records
+            ) / n_cases,
+            "clean_top1_agreement_rate": sum(
+                r["clean_receiver"]["top1_matches_winner"] for r in records
+            ) / n_cases,
+            "patched_opposite_top1_agreement_rate": sum(
+                r["patched_opposite"]["top1_matches_winner"] for r in records
+            ) / n_cases,
+            "patched_disjoint_top1_agreement_rate": sum(
+                r["patched_disjoint"]["top1_matches_winner"] for r in records
+            ) / n_cases,
+            "raw_target_patch_to_opposite_vault_rate": sum(
+                r["cond2_target_flip_ok"] for r in records
+            ) / n_cases,
+            "raw_target_patch_answer_change_rate": sum(
+                r["patched_opposite"]["winner"] != r["clean_receiver"]["winner"] for r in records
+            ) / n_cases,
+            "raw_disjoint_control_answer_change_rate": sum(
+                r["patched_disjoint"]["winner"] != r["clean_receiver"]["winner"] for r in records
+            ) / n_cases,
+            "controlled_success_perm_congruent": (
+                sum(congruent_means) / len(congruent_means) if congruent_means else None
+            ),
+            "controlled_success_perm_reversed": (
+                sum(reversed_means) / len(reversed_means) if reversed_means else None
+            ),
+            "controlled_success_matches_greedy": (
+                sum(greedy_match_means) / len(greedy_match_means) if greedy_match_means else None
+            ),
+            "controlled_success_non_greedy": (
+                sum(greedy_nonmatch_means) / len(greedy_nonmatch_means)
+                if greedy_nonmatch_means
+                else None
+            ),
+            "n_bundles_matches_greedy": len(greedy_match_means),
+            "n_bundles_non_greedy": len(greedy_nonmatch_means),
+        },
+    }
+    return summary, records
+
+
+def percentile_bootstrap_ci(
+    bundle_means: list[float],
+    *,
+    seed: int = BOOTSTRAP_SEED,
+    n_resamples: int = BOOTSTRAP_RESAMPLES,
+    alpha: float = 0.05,
+) -> tuple[float, float]:
+    rng = random.Random(seed)
+    n = len(bundle_means)
+    means = sorted(
+        sum(bundle_means[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_resamples)
+    )
+    low_pos = (alpha / 2.0) * (n_resamples - 1)
+    high_pos = (1.0 - alpha / 2.0) * (n_resamples - 1)
+
+    def _interp(pos: float) -> float:
+        lo = math.floor(pos)
+        hi = math.ceil(pos)
+        return means[lo] + (pos - lo) * (means[hi] - means[lo])
+
+    return _interp(low_pos), _interp(high_pos)
+
+
+def git_info(repo_dir: Path) -> dict[str, Any]:
+    def _git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=repo_dir, text=True).strip()
+
+    return {
+        "commit": _git("rev-parse", "HEAD"),
+        "object_format": _git("rev-parse", "--show-object-format"),
+        "dirty": bool(_git("status", "--porcelain")),
+    }
+
+
+def verify_freeze_before_test(
+    repo_dir: Path,
+    manifest_path: Path,
+    summary_path: Path,
+    *,
+    allow_resume: bool = False,
+) -> dict[str, Any]:
+    if not manifest_path.is_file():
+        raise RuntimeError(f"Missing freeze manifest: {manifest_path}")
+    info = git_info(repo_dir)
+    if info["dirty"]:
+        raise RuntimeError("Git working tree is dirty; commit freeze manifest before held-out test")
+    if summary_path.is_file() and not allow_resume:
+        raise RuntimeError(f"{summary_path} already exists; held-out test runs once")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    code_commit = manifest["git"]["commit"]
+    existing_paths = [p for p in CODE_PATHS if (repo_dir / p).exists()]
+    diff_rc = subprocess.call(
+        ["git", "diff", "--quiet", code_commit, "HEAD", "--", *existing_paths],
+        cwd=repo_dir,
+    )
+    if diff_rc != 0:
+        raise RuntimeError(f"Code or SPEC changed between discovery commit {code_commit} and HEAD")
+    return manifest
+
+
+def runtime_metadata(device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
+    return {
+        "model_id": MODEL_ID,
+        "model_revision": MODEL_REVISION,
+        "torch_version": torch.__version__,
+        "transformers_version": transformers.__version__,
+        "device": str(device),
+        "cuda_device_name": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
+        "dtype": str(dtype),
+        "dataset_seed": DATASET_SEED,
+        "bootstrap_seed": BOOTSTRAP_SEED,
+    }
+
+
+def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_smoke_stage(
+    model: Any,
+    tokenizer: Any,
+    dev_bundles: list[Bundle],
+    dev_cases: list[RenderedCase],
+    out_dir: Path,
+    device: torch.device,
+    *,
+    batch_size: int = 32,
+    hourly_gpu_usd: float = 1.50,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    turn1_table = evaluate_turn1_table(model, tokenizer, device)
+    smoke_cases = dev_cases[: N_SMOKE * 4]
+    hook_report = run_hook_checks(model, smoke_cases, device, batch_size=batch_size)
+    rec_clean, _, _, _, _ = evaluate_clean_cases(
+        model, smoke_cases, device, capture_layers=(), batch_size=batch_size
+    )
+    elapsed = time.perf_counter() - t0
+    smoke_forwards = 12 + 7 * len(smoke_cases) + 3 * len(smoke_cases)
+    num_layers = len(get_decoder_layers(model))
+    est_total_forwards = 12 + len(dev_cases) * (3 + 2 * (num_layers - 1)) + (N_TEST * 4) * 5
+    est_total_seconds = elapsed * (est_total_forwards / max(smoke_forwards, 1))
+    est_cost_usd = (est_total_seconds / 3600.0) * hourly_gpu_usd
+
+    mean_prob_mass = sum(s.prob_mass_two for s in rec_clean) / len(rec_clean)
+    clean_acc = sum(
+        s.winner == c.receiver.expected_vault for s, c in zip(rec_clean, smoke_cases, strict=True)
+    ) / len(smoke_cases)
+    if mean_prob_mass < PROB_MASS_GATE:
+        raise RuntimeError(
+            f"Smoke check failed two-candidate probability mass gate: "
+            f"{mean_prob_mass:.4f} < {PROB_MASS_GATE}"
+        )
+    if est_cost_usd > BUDGET_USD_CEILING:
+        raise RuntimeError(
+            f"Projected cost ${est_cost_usd:.2f} exceeds ${BUDGET_USD_CEILING:.2f} ceiling"
+        )
+
+    report = {
+        "stage": "smoke",
+        "n_smoke_bundles": min(N_SMOKE, len(dev_bundles)),
+        "n_smoke_cases": len(smoke_cases),
+        "turn1_table": turn1_table,
+        "hook_checks": hook_report,
+        "smoke_clean_receiver_accuracy": clean_acc,
+        "smoke_mean_candidate_prob_mass": mean_prob_mass,
+        "smoke_elapsed_seconds": elapsed,
+        "estimated_full_seconds": est_total_seconds,
+        "estimated_full_cost_usd": est_cost_usd,
+        "hourly_gpu_usd_assumed": hourly_gpu_usd,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "smoke.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
+def run_discover_stage(
+    model: Any,
+    tokenizer: Any,
+    repo_dir: Path,
+    dev_bundles: list[Bundle],
+    dev_cases: list[RenderedCase],
+    out_dir: Path,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    batch_size: int = 32,
+    hourly_gpu_usd: float = 1.50,
+) -> dict[str, Any]:
+    info = git_info(repo_dir)
+    if info["dirty"]:
+        raise RuntimeError("Commit all code changes before running discovery so code_commit is clean")
+
+    t0 = time.perf_counter()
+    smoke_report = run_smoke_stage(
+        model,
+        tokenizer,
+        dev_bundles,
+        dev_cases,
+        out_dir,
+        device,
+        batch_size=batch_size,
+        hourly_gpu_usd=hourly_gpu_usd,
+    )
+    turn1_table = smoke_report["turn1_table"]
+    turn1_all_valid = all(entry["valid"] for entry in turn1_table.values())
+
+    num_layers = len(get_decoder_layers(model))
+    candidate_layers = tuple(range(num_layers - 1))
+    rec_clean, opp_clean, dis_clean, opp_bank, dis_bank = evaluate_clean_cases(
+        model, dev_cases, device, capture_layers=candidate_layers, batch_size=batch_size
+    )
+    clean_rec_acc = sum(
+        s.winner == c.receiver.expected_vault for s, c in zip(rec_clean, dev_cases, strict=True)
+    ) / len(dev_cases)
+
+    if (not turn1_all_valid) or (clean_rec_acc < CLEAN_ACC_GATE):
+        failure = {
+            "stage": "behavioral_gate_failed",
+            "git": info,
+            "runtime": runtime_metadata(device, dtype),
+            "turn1_all_valid": turn1_all_valid,
+            "turn1_table": turn1_table,
+            "dev_clean_receiver_accuracy": clean_rec_acc,
+            "required_clean_accuracy": CLEAN_ACC_GATE,
+        }
+        (out_dir / "gate_failure.json").write_text(
+            json.dumps(failure, indent=2) + "\n", encoding="utf-8"
+        )
+        raise RuntimeError(
+            f"Behavioral gate failed (turn1_all_valid={turn1_all_valid}, "
+            f"clean_acc={clean_rec_acc:.4f} < {CLEAN_ACC_GATE}); halted before discovery patching"
+        )
+
+    layer_scores: dict[int, float] = {}
+    best_layer = 0
+    best_score = -1.0
+    best_records: list[dict[str, Any]] = []
+    best_summary: dict[str, Any] = {}
+
+    for layer_idx in candidate_layers:
+        opp_patched, dis_patched = evaluate_patched_layer(
+            model,
+            dev_cases,
+            layer_idx,
+            opp_bank[layer_idx],
+            dis_bank[layer_idx],
+            device,
+            batch_size=batch_size,
+        )
+        layer_summary, layer_records = compute_split_metrics(
+            dev_bundles,
+            dev_cases,
+            turn1_table,
+            rec_clean,
+            opp_clean,
+            dis_clean,
+            opp_patched,
+            dis_patched,
+        )
+        rate = layer_summary["controlled_success_rate"]
+        layer_scores[layer_idx] = rate
+        if rate > best_score:
+            best_score = rate
+            best_layer = layer_idx
+            best_records = layer_records
+            best_summary = layer_summary
+
+    elapsed = time.perf_counter() - t0
+    dev_cases_path = out_dir / "dev_selected_layer_cases.jsonl"
+    write_jsonl(dev_cases_path, best_records)
+
+    manifest = {
+        "protocol_version": "1.2",
+        "git": info,
+        "runtime": runtime_metadata(device, dtype),
+        "turn1_table": turn1_table,
+        "behavioral_gate": {
+            "passed": True,
+            "turn1_all_valid": turn1_all_valid,
+            "dev_clean_receiver_accuracy": clean_rec_acc,
+        },
+        "discovery": {
+            "swept_layers": list(candidate_layers),
+            "excluded_final_layer": num_layers - 1,
+            "layer_controlled_success_rates": {str(k): v for k, v in layer_scores.items()},
+            "selected_layer": best_layer,
+            "selected_layer_dev_summary": best_summary,
+            "dev_cases_sha256": sha256_file(dev_cases_path),
+            "elapsed_seconds": elapsed,
+            "estimated_cost_usd": (elapsed / 3600.0) * hourly_gpu_usd,
+        },
+    }
+    (out_dir / "freeze_manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+def run_heldout_stage(
+    model: Any,
+    repo_dir: Path,
+    test_bundles: list[Bundle],
+    test_cases: list[RenderedCase],
+    out_dir: Path,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    batch_size: int = 32,
+    hourly_gpu_usd: float = 1.50,
+    allow_resume: bool = False,
+) -> dict[str, Any]:
+    manifest_path = out_dir / "freeze_manifest.json"
+    summary_path = out_dir / "heldout_summary.json"
+    manifest = verify_freeze_before_test(
+        repo_dir, manifest_path, summary_path, allow_resume=allow_resume
+    )
+    selected_layer = int(manifest["discovery"]["selected_layer"])
+    turn1_table = manifest["turn1_table"]
+
+    t0 = time.perf_counter()
+    rec_clean, opp_clean, dis_clean, opp_bank, dis_bank = evaluate_clean_cases(
+        model, test_cases, device, capture_layers=(selected_layer,), batch_size=batch_size
+    )
+    opp_patched, dis_patched = evaluate_patched_layer(
+        model,
+        test_cases,
+        selected_layer,
+        opp_bank[selected_layer],
+        dis_bank[selected_layer],
+        device,
+        batch_size=batch_size,
+    )
+    heldout_metrics, heldout_records = compute_split_metrics(
+        test_bundles,
+        test_cases,
+        turn1_table,
+        rec_clean,
+        opp_clean,
+        dis_clean,
+        opp_patched,
+        dis_patched,
+    )
+    elapsed = time.perf_counter() - t0
+    cases_path = out_dir / "heldout_cases.jsonl"
+    write_jsonl(cases_path, heldout_records)
+
+    result = {
+        "protocol_version": "1.2",
+        "test_git": git_info(repo_dir),
+        "freeze_manifest_sha256": sha256_file(manifest_path),
+        "selected_layer": selected_layer,
+        "runtime": runtime_metadata(device, dtype),
+        "heldout": heldout_metrics,
+        "heldout_cases_sha256": sha256_file(cases_path),
+        "elapsed_seconds": elapsed,
+        "estimated_cost_usd": (elapsed / 3600.0) * hourly_gpu_usd,
+    }
+    summary_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def load_pinned_model_and_tokenizer(device_str: str = "cuda") -> tuple[Any, Any, torch.device, torch.dtype]:
+    device = torch.device(device_str)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested (--device cuda) but torch.cuda.is_available() is False")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL_ID,
+        revision=MODEL_REVISION,
+        dtype=dtype,
+    ).to(device)
+    model.eval()
+    return model, tokenizer, device, dtype
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "stage",
+        choices=("verify-tokens", "smoke", "discover", "test"),
+        help="Execution stage (run verify-tokens locally; smoke -> discover -> commit freeze -> test on CUDA)",
+    )
+    parser.add_argument("--out-dir", type=Path, default=Path("results"))
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--hourly-gpu-usd", type=float, default=1.50)
+    parser.add_argument("--resume", action="store_true", help="Resume an interrupted held-out test")
+    args = parser.parse_args()
+
+    repo_dir = Path(__file__).resolve().parent
+    dev_bundles, test_bundles = build_bundles()
+
+    if args.stage == "verify-tokens":
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+        scored_ids = verify_vocabularies(tokenizer)
+        dev_cases, test_cases = render_all_and_assert_disjoint(
+            dev_bundles, test_bundles, tokenizer, scored_ids
+        )
+        print(
+            f"Verified {len(dev_cases)} dev cases and {len(test_cases)} held-out cases "
+            f"(seq_len={len(dev_cases[0].receiver.input_ids)}, you_idx={dev_cases[0].receiver.you_idx})."
+        )
+        return
+
+    model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(args.device)
+    scored_ids = verify_vocabularies(tokenizer)
+    dev_cases, test_cases = render_all_and_assert_disjoint(
+        dev_bundles, test_bundles, tokenizer, scored_ids
+    )
+
+    if args.stage == "smoke":
+        report = run_smoke_stage(
+            model,
+            tokenizer,
+            dev_bundles,
+            dev_cases,
+            args.out_dir,
+            device,
+            batch_size=args.batch_size,
+            hourly_gpu_usd=args.hourly_gpu_usd,
+        )
+        print(json.dumps(report, indent=2))
+    elif args.stage == "discover":
+        manifest = run_discover_stage(
+            model,
+            tokenizer,
+            repo_dir,
+            dev_bundles,
+            dev_cases,
+            args.out_dir,
+            device,
+            dtype,
+            batch_size=args.batch_size,
+            hourly_gpu_usd=args.hourly_gpu_usd,
+        )
+        print(
+            f"Discovery complete. Selected layer L*={manifest['discovery']['selected_layer']}. "
+            f"Commit {args.out_dir / 'freeze_manifest.json'} before running 'test'."
+        )
+    elif args.stage == "test":
+        result = run_heldout_stage(
+            model,
+            repo_dir,
+            test_bundles,
+            test_cases,
+            args.out_dir,
+            device,
+            dtype,
+            batch_size=args.batch_size,
+            hourly_gpu_usd=args.hourly_gpu_usd,
+            allow_resume=args.resume,
+        )
+        held = result["heldout"]
+        print(
+            f"Held-out controlled success: {held['controlled_success_rate']:.4f} "
+            f"(95% CI: [{held['bootstrap_ci_95'][0]:.4f}, {held['bootstrap_ci_95'][1]:.4f}], "
+            f"pass={held['exceeds_50pct_lower_bound']})"
+        )
+
+
+if __name__ == "__main__":
+    main()
