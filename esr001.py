@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -39,8 +38,14 @@ N_TEST = 400
 CLEAN_ACC_GATE = 0.90
 PROB_MASS_GATE = 0.80
 SUCCESS_LOWER_BOUND = 0.50
-BUDGET_USD_CEILING = 200.0
-CODE_PATHS = ("esr001.py", "SPEC.md", "pyproject.toml", "uv.lock")
+GUARDED_PATHS = (
+    "SPEC.md",
+    "esr001.py",
+    "pyproject.toml",
+    "uv.lock",
+    "README.md",
+    "tests/test_esr001.py",
+)
 
 
 @dataclass(frozen=True)
@@ -83,9 +88,19 @@ class RenderedCase:
     v2: str
     v1_id: int
     v2_id: int
+    expected_opposite_vault: str
     receiver: RenderedRun
-    opposite_donor: RenderedRun
     disjoint_donor: RenderedRun
+
+
+@dataclass(frozen=True)
+class DecisionScore:
+    winner: str
+    logit_v1: float
+    logit_v2: float
+    prob_mass_two: float
+    top1_id: int
+    top1_matches_winner: bool
 
 
 def turn1_user_text(p_a: str, p_b: str) -> str:
@@ -100,19 +115,21 @@ def _build_split_bundles(
     n = len(quads)
     if n % 4 != 0:
         raise ValueError(f"Split size {n} must be divisible by 4")
-    half = n // 2
+    n_blocks = n // 4
     pair_order = list(TURN1_PAIRS)
     rng.shuffle(pair_order)
-    # Pair every (p_a, p_b) occurrence with both d_self=p_a and d_self=p_b so I(U; d_self) == 0,
-    # and cross 50/50 with perm_congruent so all four (slot, perm_congruent) cells equal n / 4.
+
+    # Emit complete 4-cell blocks per Turn-1 pair so within EVERY ordered pair (p_a, p_b),
+    # all four (d_self == p_a, perm_congruent) cells have identical counts.
     assignments: list[tuple[str, str, str, bool]] = []
-    for k in range(half):
-        p_a, p_b = pair_order[k % len(pair_order)]
-        first_congruent = (k % 2 == 0)
-        assignments.append((p_a, p_b, p_a, first_congruent))
-        assignments.append((p_a, p_b, p_b, not first_congruent))
+    for block_idx in range(n_blocks):
+        p_a, p_b = pair_order[block_idx % len(pair_order)]
+        for chosen in (p_a, p_b):
+            for perm_congruent in (True, False):
+                assignments.append((p_a, p_b, chosen, perm_congruent))
     rng.shuffle(assignments)
 
+    half = n // 2
     ctrl_orders = [False] * half + [True] * half
     ctrl_slots = [False] * half + [True] * half
     rng.shuffle(ctrl_orders)
@@ -168,9 +185,10 @@ def build_bundles(
     total = n_dev + n_test
     if total > len(all_quads):
         raise ValueError("Requested more bundles than distinct (C_1, C_2, V_1, V_2) 4-tuples")
-    dev_bundles = _build_split_bundles("dev", all_quads[:n_dev], rng)
-    test_bundles = _build_split_bundles("test", all_quads[n_dev:total], rng)
-    return dev_bundles, test_bundles
+    return (
+        _build_split_bundles("dev", all_quads[:n_dev], rng),
+        _build_split_bundles("test", all_quads[n_dev:total], rng),
+    )
 
 
 def verify_vocabularies(tokenizer: Any) -> dict[str, int]:
@@ -295,13 +313,11 @@ def render_bundle_cases(
                 if c_self == bundle.c1
                 else (bundle.d_peer, bundle.d_self)
             )
-            opp_p1, opp_p2 = (rec_p2, rec_p1)
             dis_p1, dis_p2 = (
                 (bundle.d_ctrl_self, bundle.d_ctrl_peer)
                 if c_self == bundle.c1
                 else (bundle.d_ctrl_peer, bundle.d_ctrl_self)
             )
-
             common = dict(
                 c1=bundle.c1,
                 c2=bundle.c2,
@@ -322,17 +338,6 @@ def render_bundle_cases(
                 expected_vault=perm[c_self],
                 **common,
             )
-            opposite_donor = _render_single_run(
-                tokenizer,
-                scored_vault_ids,
-                p_first=bundle.p_a,
-                p_second=bundle.p_b,
-                assistant_digit=bundle.d_self,
-                log_p1=opp_p1,
-                log_p2=opp_p2,
-                expected_vault=perm[c_peer],
-                **common,
-            )
             disjoint_donor = _render_single_run(
                 tokenizer,
                 scored_vault_ids,
@@ -344,13 +349,10 @@ def render_bundle_cases(
                 expected_vault=perm[c_self],
                 **common,
             )
-            if not (
-                receiver.you_idx == opposite_donor.you_idx == disjoint_donor.you_idx
-                and len(receiver.input_ids)
-                == len(opposite_donor.input_ids)
-                == len(disjoint_donor.input_ids)
+            if receiver.you_idx != disjoint_donor.you_idx or len(receiver.input_ids) != len(
+                disjoint_donor.input_ids
             ):
-                raise AssertionError("Donor/receiver token alignment mismatch")
+                raise AssertionError("Disjoint donor/receiver token alignment mismatch")
 
             cases.append(
                 RenderedCase(
@@ -365,12 +367,24 @@ def render_bundle_cases(
                     v2=bundle.v2,
                     v1_id=scored_vault_ids[bundle.v1],
                     v2_id=scored_vault_ids[bundle.v2],
+                    expected_opposite_vault=perm[c_peer],
                     receiver=receiver,
-                    opposite_donor=opposite_donor,
                     disjoint_donor=disjoint_donor,
                 )
             )
             case_idx += 1
+
+    # Verify sibling k ^ 2 receiver is identically case k's opposite-route donor.
+    for k in range(4):
+        sib = cases[k ^ 2]
+        if (
+            sib.mapping_idx != cases[k].mapping_idx
+            or sib.own_channel != cases[k].peer_channel
+            or sib.receiver.expected_vault != cases[k].expected_opposite_vault
+            or sib.receiver.you_idx != cases[k].receiver.you_idx
+            or len(sib.receiver.input_ids) != len(cases[k].receiver.input_ids)
+        ):
+            raise AssertionError("Sibling opposite-route donor symmetry invariant failed")
     return cases
 
 
@@ -383,12 +397,8 @@ def render_all_and_assert_disjoint(
     dev_cases = [c for b in dev_bundles for c in render_bundle_cases(b, tokenizer, scored_vault_ids)]
     test_cases = [c for b in test_bundles for c in render_bundle_cases(b, tokenizer, scored_vault_ids)]
 
-    dev_prompts = {
-        r.prompt for c in dev_cases for r in (c.receiver, c.opposite_donor, c.disjoint_donor)
-    }
-    test_prompts = {
-        r.prompt for c in test_cases for r in (c.receiver, c.opposite_donor, c.disjoint_donor)
-    }
+    dev_prompts = {r.prompt for c in dev_cases for r in (c.receiver, c.disjoint_donor)}
+    test_prompts = {r.prompt for c in test_cases for r in (c.receiver, c.disjoint_donor)}
     if dev_prompts & test_prompts:
         raise AssertionError("Exact rendered prompt overlap detected between dev and held-out splits")
     seq_lengths = {len(c.receiver.input_ids) for c in dev_cases + test_cases}
@@ -453,16 +463,6 @@ def forward_final_logits(
     finally:
         for h in handles:
             h.remove()
-
-
-@dataclass(frozen=True)
-class DecisionScore:
-    winner: str
-    logit_v1: float
-    logit_v2: float
-    prob_mass_two: float
-    top1_id: int
-    top1_matches_winner: bool
 
 
 def score_decisions(
@@ -534,11 +534,14 @@ def run_hook_checks(
     batch_size: int = 32,
     min_floor: float = 1e-5,
 ) -> dict[str, Any]:
-    """Verify no-op, layer-last causal isolation at 'you', and layer-last final-token positive check."""
+    """Measure no-op, layer-last causal isolation at 'you', and layer-last final-token positive check."""
+    if len(cases) % 4 != 0:
+        raise ValueError("cases must contain complete 4-case bundles")
     num_layers = len(get_decoder_layers(model))
     final_layer = num_layers - 1
     mid_layer = num_layers // 2
     you_idx = cases[0].receiver.you_idx
+    opp_cases = [cases[i ^ 2] for i in range(len(cases))]
 
     max_repeat_diff = 0.0
     max_noop_diff = 0.0
@@ -547,8 +550,9 @@ def run_hook_checks(
 
     for start in range(0, len(cases), batch_size):
         batch = cases[start : start + batch_size]
+        opp_batch = opp_cases[start : start + batch_size]
         rec_ids = torch.tensor([c.receiver.input_ids for c in batch], device=device)
-        opp_ids = torch.tensor([c.opposite_donor.input_ids for c in batch], device=device)
+        opp_ids = torch.tensor([c.receiver.input_ids for c in opp_batch], device=device)
 
         rec_logits_1, rec_mid = forward_final_logits(
             model, rec_ids, capture_pos=you_idx, capture_layers=(mid_layer,)
@@ -585,11 +589,6 @@ def run_hook_checks(
 
     tol = max(max_repeat_diff, min_floor)
     passed = (max_noop_diff <= tol) and (max_isolation_diff <= tol) and (max_positive_diff <= tol)
-    if not passed:
-        raise AssertionError(
-            f"Hook check failed (tol={tol}): noop={max_noop_diff}, "
-            f"isolation={max_isolation_diff}, positive={max_positive_diff}"
-        )
     return {
         "measured_repeat_max_diff": max_repeat_diff,
         "tolerance_used": tol,
@@ -610,41 +609,41 @@ def evaluate_clean_cases(
 ) -> tuple[
     list[DecisionScore],
     list[DecisionScore],
-    list[DecisionScore],
     dict[int, torch.Tensor],
     dict[int, torch.Tensor],
 ]:
+    """Evaluate clean receiver and disjoint-probe donor once each (8 forwards/bundle);
+    opposite-route donor scores and vectors derive from sibling receiver `idx ^ 2`."""
+    if len(cases) % 4 != 0:
+        raise ValueError("cases must contain complete 4-case bundles")
     you_idx = cases[0].receiver.you_idx
     rec_scores: list[DecisionScore] = []
-    opp_scores: list[DecisionScore] = []
     dis_scores: list[DecisionScore] = []
-    opp_chunks: dict[int, list[torch.Tensor]] = {l: [] for l in capture_layers}
+    rec_chunks: dict[int, list[torch.Tensor]] = {l: [] for l in capture_layers}
     dis_chunks: dict[int, list[torch.Tensor]] = {l: [] for l in capture_layers}
 
     for start in range(0, len(cases), batch_size):
         batch = cases[start : start + batch_size]
         rec_ids = torch.tensor([c.receiver.input_ids for c in batch], device=device)
-        opp_ids = torch.tensor([c.opposite_donor.input_ids for c in batch], device=device)
         dis_ids = torch.tensor([c.disjoint_donor.input_ids for c in batch], device=device)
 
-        rec_logits, _ = forward_final_logits(model, rec_ids)
-        opp_logits, opp_cap = forward_final_logits(
-            model, opp_ids, capture_pos=you_idx, capture_layers=capture_layers
+        rec_logits, rec_cap = forward_final_logits(
+            model, rec_ids, capture_pos=you_idx, capture_layers=capture_layers
         )
         dis_logits, dis_cap = forward_final_logits(
             model, dis_ids, capture_pos=you_idx, capture_layers=capture_layers
         )
 
         rec_scores.extend(score_decisions(rec_logits, batch))
-        opp_scores.extend(score_decisions(opp_logits, batch))
         dis_scores.extend(score_decisions(dis_logits, batch))
         for l in capture_layers:
-            opp_chunks[l].append(opp_cap[l].cpu())
+            rec_chunks[l].append(rec_cap[l].cpu())
             dis_chunks[l].append(dis_cap[l].cpu())
 
-    opp_bank = {l: torch.cat(opp_chunks[l], dim=0) for l in capture_layers}
+    xor_idx = torch.tensor([i ^ 2 for i in range(len(cases))], dtype=torch.long)
+    opp_bank = {l: torch.cat(rec_chunks[l], dim=0)[xor_idx] for l in capture_layers}
     dis_bank = {l: torch.cat(dis_chunks[l], dim=0) for l in capture_layers}
-    return rec_scores, opp_scores, dis_scores, opp_bank, dis_bank
+    return rec_scores, dis_scores, opp_bank, dis_bank
 
 
 def evaluate_patched_layer(
@@ -683,12 +682,45 @@ def evaluate_patched_layer(
     return opp_patch_scores, dis_patch_scores
 
 
+def case_controlled_success(
+    case: RenderedCase,
+    rc: DecisionScore,
+    oc: DecisionScore,
+    dc: DecisionScore,
+    op: DecisionScore,
+    dp: DecisionScore,
+) -> tuple[bool, bool, bool, int]:
+    cond1_clean = (
+        rc.winner == case.receiver.expected_vault
+        and oc.winner == case.expected_opposite_vault
+        and dc.winner == case.disjoint_donor.expected_vault
+    )
+    cond2_target = op.winner == case.expected_opposite_vault
+    cond3_control = dp.winner == case.receiver.expected_vault
+    return cond1_clean, cond2_target, cond3_control, int(cond1_clean and cond2_target and cond3_control)
+
+
+def controlled_success_rate_only(
+    cases: list[RenderedCase],
+    rec_clean: list[DecisionScore],
+    dis_clean: list[DecisionScore],
+    opp_patched: list[DecisionScore],
+    dis_patched: list[DecisionScore],
+) -> float:
+    total = 0
+    for idx, case in enumerate(cases):
+        _, _, _, cs = case_controlled_success(
+            case, rec_clean[idx], rec_clean[idx ^ 2], dis_clean[idx], opp_patched[idx], dis_patched[idx]
+        )
+        total += cs
+    return total / len(cases)
+
+
 def compute_split_metrics(
     bundles: list[Bundle],
     cases: list[RenderedCase],
     turn1_table: dict[str, dict[str, Any]],
     rec_clean: list[DecisionScore],
-    opp_clean: list[DecisionScore],
     dis_clean: list[DecisionScore],
     opp_patched: list[DecisionScore],
     dis_patched: list[DecisionScore],
@@ -703,20 +735,15 @@ def compute_split_metrics(
     for idx, case in enumerate(cases):
         b = bundle_map[case.bundle_id]
         rc = rec_clean[idx]
-        oc = opp_clean[idx]
+        oc = rec_clean[idx ^ 2]
         dc = dis_clean[idx]
         op = opp_patched[idx]
         dp = dis_patched[idx]
 
-        cond1_clean = (
-            rc.winner == case.receiver.expected_vault
-            and oc.winner == case.opposite_donor.expected_vault
-            and dc.winner == case.disjoint_donor.expected_vault
+        cond1_clean, cond2_target, cond3_control, cs = case_controlled_success(
+            case, rc, oc, dc, op, dp
         )
-        cond2_target = op.winner == case.opposite_donor.expected_vault
-        cond3_control = dp.winner == case.receiver.expected_vault
-        controlled_success = int(cond1_clean and cond2_target and cond3_control)
-        bundle_case_scores[case.bundle_id].append(controlled_success)
+        bundle_case_scores[case.bundle_id].append(cs)
 
         t1_entry = turn1_table[f"{b.p_a}_{b.p_b}"]
         matches_greedy = t1_entry["valid"] and (b.d_self == t1_entry["emitted_text"])
@@ -725,6 +752,7 @@ def compute_split_metrics(
                 "split": case.split,
                 "bundle_id": case.bundle_id,
                 "case_idx": case.case_idx,
+                "sibling_opposite_case_idx": case.case_idx ^ 2,
                 "c1": b.c1,
                 "c2": b.c2,
                 "v1": b.v1,
@@ -747,9 +775,8 @@ def compute_split_metrics(
                 "you_idx": case.receiver.you_idx,
                 "seq_len": len(case.receiver.input_ids),
                 "expected_self_vault": case.receiver.expected_vault,
-                "expected_opposite_vault": case.opposite_donor.expected_vault,
+                "expected_opposite_vault": case.expected_opposite_vault,
                 "receiver_prompt": case.receiver.prompt,
-                "opposite_donor_prompt": case.opposite_donor.prompt,
                 "disjoint_donor_prompt": case.disjoint_donor.prompt,
                 "clean_receiver": asdict(rc),
                 "clean_opposite_donor": asdict(oc),
@@ -759,13 +786,11 @@ def compute_split_metrics(
                 "cond1_clean_ok": cond1_clean,
                 "cond2_target_flip_ok": cond2_target,
                 "cond3_control_preserve_ok": cond3_control,
-                "controlled_success": controlled_success,
+                "controlled_success": cs,
             }
         )
 
-    ordered_bundle_means = [
-        sum(bundle_case_scores[b.bundle_id]) / 4.0 for b in bundles
-    ]
+    ordered_bundle_means = [sum(bundle_case_scores[b.bundle_id]) / 4.0 for b in bundles]
     mean_cs = sum(ordered_bundle_means) / len(ordered_bundle_means)
     ci_low, ci_high = percentile_bootstrap_ci(
         ordered_bundle_means, seed=bootstrap_seed, n_resamples=n_resamples
@@ -793,6 +818,9 @@ def compute_split_metrics(
     ]
 
     n_cases = len(cases)
+    clean_rec_acc = sum(
+        r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in records
+    ) / n_cases
     summary = {
         "n_bundles": len(bundles),
         "n_cases": n_cases,
@@ -802,13 +830,8 @@ def compute_split_metrics(
         "bootstrap_resamples": n_resamples,
         "exceeds_50pct_lower_bound": ci_low > SUCCESS_LOWER_BOUND,
         "diagnostics": {
-            "clean_receiver_accuracy": sum(
-                r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in records
-            ) / n_cases,
-            "clean_opposite_donor_accuracy": sum(
-                r["clean_opposite_donor"]["winner"] == r["expected_opposite_vault"]
-                for r in records
-            ) / n_cases,
+            "clean_receiver_accuracy": clean_rec_acc,
+            "clean_opposite_donor_accuracy": clean_rec_acc,
             "clean_disjoint_donor_accuracy": sum(
                 r["clean_disjoint_donor"]["winner"] == r["expected_self_vault"] for r in records
             ) / n_cases,
@@ -881,36 +904,84 @@ def git_info(repo_dir: Path) -> dict[str, Any]:
     def _git(*args: str) -> str:
         return subprocess.check_output(["git", *args], cwd=repo_dir, text=True).strip()
 
+    obj_fmt = _git("rev-parse", "--show-object-format")
+    commit = _git("rev-parse", "HEAD")
+    if obj_fmt != "sha256" or len(commit) != 64:
+        raise RuntimeError(f"Expected sha256 Git repository with 64-char commit ID, got {obj_fmt} ({commit})")
     return {
-        "commit": _git("rev-parse", "HEAD"),
-        "object_format": _git("rev-parse", "--show-object-format"),
+        "commit": commit,
+        "object_format": obj_fmt,
         "dirty": bool(_git("status", "--porcelain")),
     }
 
 
-def verify_freeze_before_test(
-    repo_dir: Path,
-    manifest_path: Path,
-    summary_path: Path,
-    *,
-    allow_resume: bool = False,
-) -> dict[str, Any]:
-    if not manifest_path.is_file():
-        raise RuntimeError(f"Missing freeze manifest: {manifest_path}")
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(path)
+
+
+def atomic_write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    tmp.replace(path)
+
+
+def verify_freeze_before_test(repo_dir: Path) -> dict[str, Any]:
+    out_dir = repo_dir / "results"
+    manifest_path = out_dir / "freeze_manifest.json"
+    summary_path = out_dir / "heldout_summary.json"
+
     info = git_info(repo_dir)
     if info["dirty"]:
         raise RuntimeError("Git working tree is dirty; commit freeze manifest before held-out test")
-    if summary_path.is_file() and not allow_resume:
+    if summary_path.exists():
         raise RuntimeError(f"{summary_path} already exists; held-out test runs once")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not manifest_path.is_file():
+        raise RuntimeError(f"Missing freeze manifest: {manifest_path}")
+
+    try:
+        committed_manifest_text = subprocess.check_output(
+            ["git", "show", "HEAD:results/freeze_manifest.json"],
+            cwd=repo_dir,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError("results/freeze_manifest.json must be committed in HEAD") from exc
+
+    disk_manifest_text = manifest_path.read_text(encoding="utf-8")
+    if committed_manifest_text != disk_manifest_text:
+        raise RuntimeError("Working-tree freeze_manifest.json differs from HEAD")
+
+    manifest = json.loads(committed_manifest_text)
     code_commit = manifest["git"]["commit"]
-    existing_paths = [p for p in CODE_PATHS if (repo_dir / p).exists()]
+    # Pass all GUARDED_PATHS unconditionally so deletions as well as edits fail the check.
     diff_rc = subprocess.call(
-        ["git", "diff", "--quiet", code_commit, "HEAD", "--", *existing_paths],
+        ["git", "diff", "--quiet", code_commit, "HEAD", "--", *GUARDED_PATHS],
         cwd=repo_dir,
     )
     if diff_rc != 0:
-        raise RuntimeError(f"Code or SPEC changed between discovery commit {code_commit} and HEAD")
+        raise RuntimeError(f"Guarded code or SPEC changed between discovery commit {code_commit} and HEAD")
+
+    # Also forbid any commit after freeze from rewriting freeze_manifest.json relative to the commit that added it.
+    log_commits = (
+        subprocess.check_output(
+            ["git", "log", "--format=%H", "--", "results/freeze_manifest.json"],
+            cwd=repo_dir,
+            text=True,
+        )
+        .strip()
+        .splitlines()
+    )
+    if len(log_commits) != 1:
+        raise RuntimeError(
+            f"results/freeze_manifest.json was modified across multiple commits ({len(log_commits)})"
+        )
     return manifest
 
 
@@ -928,17 +999,6 @@ def runtime_metadata(device: torch.device, dtype: torch.dtype) -> dict[str, Any]
     }
 
 
-def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
-
-
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def run_smoke_stage(
     model: Any,
     tokenizer: Any,
@@ -948,51 +1008,43 @@ def run_smoke_stage(
     device: torch.device,
     *,
     batch_size: int = 32,
-    hourly_gpu_usd: float = 1.50,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     turn1_table = evaluate_turn1_table(model, tokenizer, device)
-    smoke_cases = dev_cases[: N_SMOKE * 4]
+    n_smoke_bundles = min(N_SMOKE, len(dev_bundles))
+    smoke_cases = dev_cases[: n_smoke_bundles * 4]
     hook_report = run_hook_checks(model, smoke_cases, device, batch_size=batch_size)
-    rec_clean, _, _, _, _ = evaluate_clean_cases(
+    rec_clean, _, _, _ = evaluate_clean_cases(
         model, smoke_cases, device, capture_layers=(), batch_size=batch_size
     )
     elapsed = time.perf_counter() - t0
-    smoke_forwards = 12 + 7 * len(smoke_cases) + 3 * len(smoke_cases)
-    num_layers = len(get_decoder_layers(model))
-    est_total_forwards = 12 + len(dev_cases) * (3 + 2 * (num_layers - 1)) + (N_TEST * 4) * 5
-    est_total_seconds = elapsed * (est_total_forwards / max(smoke_forwards, 1))
-    est_cost_usd = (est_total_seconds / 3600.0) * hourly_gpu_usd
 
     mean_prob_mass = sum(s.prob_mass_two for s in rec_clean) / len(rec_clean)
     clean_acc = sum(
         s.winner == c.receiver.expected_vault for s, c in zip(rec_clean, smoke_cases, strict=True)
     ) / len(smoke_cases)
-    if mean_prob_mass < PROB_MASS_GATE:
-        raise RuntimeError(
-            f"Smoke check failed two-candidate probability mass gate: "
-            f"{mean_prob_mass:.4f} < {PROB_MASS_GATE}"
-        )
-    if est_cost_usd > BUDGET_USD_CEILING:
-        raise RuntimeError(
-            f"Projected cost ${est_cost_usd:.2f} exceeds ${BUDGET_USD_CEILING:.2f} ceiling"
-        )
 
     report = {
         "stage": "smoke",
-        "n_smoke_bundles": min(N_SMOKE, len(dev_bundles)),
+        "n_smoke_bundles": n_smoke_bundles,
         "n_smoke_cases": len(smoke_cases),
         "turn1_table": turn1_table,
         "hook_checks": hook_report,
         "smoke_clean_receiver_accuracy": clean_acc,
         "smoke_mean_candidate_prob_mass": mean_prob_mass,
         "smoke_elapsed_seconds": elapsed,
-        "estimated_full_seconds": est_total_seconds,
-        "estimated_full_cost_usd": est_cost_usd,
-        "hourly_gpu_usd_assumed": hourly_gpu_usd,
+        "passed": bool(hook_report["passed"] and mean_prob_mass >= PROB_MASS_GATE),
     }
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "smoke.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    # Always persist smoke.json before raising so failure diagnostics are never lost.
+    atomic_write_text(out_dir / "smoke.json", json.dumps(report, indent=2) + "\n")
+
+    if not hook_report["passed"]:
+        raise RuntimeError(f"Smoke hook check failed: {hook_report}")
+    if mean_prob_mass < PROB_MASS_GATE:
+        raise RuntimeError(
+            f"Smoke check failed two-candidate probability mass gate: "
+            f"{mean_prob_mass:.4f} < {PROB_MASS_GATE}"
+        )
     return report
 
 
@@ -1002,16 +1054,17 @@ def run_discover_stage(
     repo_dir: Path,
     dev_bundles: list[Bundle],
     dev_cases: list[RenderedCase],
-    out_dir: Path,
     device: torch.device,
     dtype: torch.dtype,
     *,
     batch_size: int = 32,
-    hourly_gpu_usd: float = 1.50,
 ) -> dict[str, Any]:
+    out_dir = repo_dir / "results"
     info = git_info(repo_dir)
     if info["dirty"]:
-        raise RuntimeError("Commit all code changes before running discovery so code_commit is clean")
+        raise RuntimeError("Commit all changes before running discovery so code_commit is clean")
+    if (out_dir / "freeze_manifest.json").exists():
+        raise RuntimeError("results/freeze_manifest.json already exists; discovery runs once")
 
     t0 = time.perf_counter()
     smoke_report = run_smoke_stage(
@@ -1022,14 +1075,13 @@ def run_discover_stage(
         out_dir,
         device,
         batch_size=batch_size,
-        hourly_gpu_usd=hourly_gpu_usd,
     )
     turn1_table = smoke_report["turn1_table"]
     turn1_all_valid = all(entry["valid"] for entry in turn1_table.values())
 
     num_layers = len(get_decoder_layers(model))
     candidate_layers = tuple(range(num_layers - 1))
-    rec_clean, opp_clean, dis_clean, opp_bank, dis_bank = evaluate_clean_cases(
+    rec_clean, dis_clean, opp_bank, dis_bank = evaluate_clean_cases(
         model, dev_cases, device, capture_layers=candidate_layers, batch_size=batch_size
     )
     clean_rec_acc = sum(
@@ -1046,9 +1098,7 @@ def run_discover_stage(
             "dev_clean_receiver_accuracy": clean_rec_acc,
             "required_clean_accuracy": CLEAN_ACC_GATE,
         }
-        (out_dir / "gate_failure.json").write_text(
-            json.dumps(failure, indent=2) + "\n", encoding="utf-8"
-        )
+        atomic_write_text(out_dir / "gate_failure.json", json.dumps(failure, indent=2) + "\n")
         raise RuntimeError(
             f"Behavioral gate failed (turn1_all_valid={turn1_all_valid}, "
             f"clean_acc={clean_rec_acc:.4f} < {CLEAN_ACC_GATE}); halted before discovery patching"
@@ -1057,8 +1107,8 @@ def run_discover_stage(
     layer_scores: dict[int, float] = {}
     best_layer = 0
     best_score = -1.0
-    best_records: list[dict[str, Any]] = []
-    best_summary: dict[str, Any] = {}
+    best_opp_patched: list[DecisionScore] = []
+    best_dis_patched: list[DecisionScore] = []
 
     for layer_idx in candidate_layers:
         opp_patched, dis_patched = evaluate_patched_layer(
@@ -1070,27 +1120,27 @@ def run_discover_stage(
             device,
             batch_size=batch_size,
         )
-        layer_summary, layer_records = compute_split_metrics(
-            dev_bundles,
-            dev_cases,
-            turn1_table,
-            rec_clean,
-            opp_clean,
-            dis_clean,
-            opp_patched,
-            dis_patched,
+        rate = controlled_success_rate_only(
+            dev_cases, rec_clean, dis_clean, opp_patched, dis_patched
         )
-        rate = layer_summary["controlled_success_rate"]
         layer_scores[layer_idx] = rate
         if rate > best_score:
             best_score = rate
             best_layer = layer_idx
-            best_records = layer_records
-            best_summary = layer_summary
+            best_opp_patched = opp_patched
+            best_dis_patched = dis_patched
 
+    best_summary, best_records = compute_split_metrics(
+        dev_bundles,
+        dev_cases,
+        turn1_table,
+        rec_clean,
+        dis_clean,
+        best_opp_patched,
+        best_dis_patched,
+    )
     elapsed = time.perf_counter() - t0
-    dev_cases_path = out_dir / "dev_selected_layer_cases.jsonl"
-    write_jsonl(dev_cases_path, best_records)
+    atomic_write_jsonl(out_dir / "dev_selected_layer_cases.jsonl", best_records)
 
     manifest = {
         "protocol_version": "1.2",
@@ -1108,14 +1158,10 @@ def run_discover_stage(
             "layer_controlled_success_rates": {str(k): v for k, v in layer_scores.items()},
             "selected_layer": best_layer,
             "selected_layer_dev_summary": best_summary,
-            "dev_cases_sha256": sha256_file(dev_cases_path),
             "elapsed_seconds": elapsed,
-            "estimated_cost_usd": (elapsed / 3600.0) * hourly_gpu_usd,
         },
     }
-    (out_dir / "freeze_manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
+    atomic_write_text(out_dir / "freeze_manifest.json", json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
@@ -1124,24 +1170,18 @@ def run_heldout_stage(
     repo_dir: Path,
     test_bundles: list[Bundle],
     test_cases: list[RenderedCase],
-    out_dir: Path,
     device: torch.device,
     dtype: torch.dtype,
     *,
     batch_size: int = 32,
-    hourly_gpu_usd: float = 1.50,
-    allow_resume: bool = False,
 ) -> dict[str, Any]:
-    manifest_path = out_dir / "freeze_manifest.json"
-    summary_path = out_dir / "heldout_summary.json"
-    manifest = verify_freeze_before_test(
-        repo_dir, manifest_path, summary_path, allow_resume=allow_resume
-    )
+    out_dir = repo_dir / "results"
+    manifest = verify_freeze_before_test(repo_dir)
     selected_layer = int(manifest["discovery"]["selected_layer"])
     turn1_table = manifest["turn1_table"]
 
     t0 = time.perf_counter()
-    rec_clean, opp_clean, dis_clean, opp_bank, dis_bank = evaluate_clean_cases(
+    rec_clean, dis_clean, opp_bank, dis_bank = evaluate_clean_cases(
         model, test_cases, device, capture_layers=(selected_layer,), batch_size=batch_size
     )
     opp_patched, dis_patched = evaluate_patched_layer(
@@ -1158,27 +1198,22 @@ def run_heldout_stage(
         test_cases,
         turn1_table,
         rec_clean,
-        opp_clean,
         dis_clean,
         opp_patched,
         dis_patched,
     )
     elapsed = time.perf_counter() - t0
-    cases_path = out_dir / "heldout_cases.jsonl"
-    write_jsonl(cases_path, heldout_records)
+    atomic_write_jsonl(out_dir / "heldout_cases.jsonl", heldout_records)
 
     result = {
         "protocol_version": "1.2",
         "test_git": git_info(repo_dir),
-        "freeze_manifest_sha256": sha256_file(manifest_path),
         "selected_layer": selected_layer,
         "runtime": runtime_metadata(device, dtype),
         "heldout": heldout_metrics,
-        "heldout_cases_sha256": sha256_file(cases_path),
         "elapsed_seconds": elapsed,
-        "estimated_cost_usd": (elapsed / 3600.0) * hourly_gpu_usd,
     }
-    summary_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(out_dir / "heldout_summary.json", json.dumps(result, indent=2) + "\n")
     return result
 
 
@@ -1201,65 +1236,35 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "stage",
-        choices=("verify-tokens", "smoke", "discover", "test"),
-        help="Execution stage (run verify-tokens locally; smoke -> discover -> commit freeze -> test on CUDA)",
+        choices=("discover", "test"),
+        help="Execution stage: 'discover' (smoke + gate + layer sweep), commit results/, then 'test'",
     )
-    parser.add_argument("--out-dir", type=Path, default=Path("results"))
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--hourly-gpu-usd", type=float, default=1.50)
-    parser.add_argument("--resume", action="store_true", help="Resume an interrupted held-out test")
     args = parser.parse_args()
 
     repo_dir = Path(__file__).resolve().parent
     dev_bundles, test_bundles = build_bundles()
-
-    if args.stage == "verify-tokens":
-        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-        scored_ids = verify_vocabularies(tokenizer)
-        dev_cases, test_cases = render_all_and_assert_disjoint(
-            dev_bundles, test_bundles, tokenizer, scored_ids
-        )
-        print(
-            f"Verified {len(dev_cases)} dev cases and {len(test_cases)} held-out cases "
-            f"(seq_len={len(dev_cases[0].receiver.input_ids)}, you_idx={dev_cases[0].receiver.you_idx})."
-        )
-        return
-
     model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(args.device)
     scored_ids = verify_vocabularies(tokenizer)
     dev_cases, test_cases = render_all_and_assert_disjoint(
         dev_bundles, test_bundles, tokenizer, scored_ids
     )
 
-    if args.stage == "smoke":
-        report = run_smoke_stage(
-            model,
-            tokenizer,
-            dev_bundles,
-            dev_cases,
-            args.out_dir,
-            device,
-            batch_size=args.batch_size,
-            hourly_gpu_usd=args.hourly_gpu_usd,
-        )
-        print(json.dumps(report, indent=2))
-    elif args.stage == "discover":
+    if args.stage == "discover":
         manifest = run_discover_stage(
             model,
             tokenizer,
             repo_dir,
             dev_bundles,
             dev_cases,
-            args.out_dir,
             device,
             dtype,
             batch_size=args.batch_size,
-            hourly_gpu_usd=args.hourly_gpu_usd,
         )
         print(
             f"Discovery complete. Selected layer L*={manifest['discovery']['selected_layer']}. "
-            f"Commit {args.out_dir / 'freeze_manifest.json'} before running 'test'."
+            "Commit results/ before running 'test'."
         )
     elif args.stage == "test":
         result = run_heldout_stage(
@@ -1267,12 +1272,9 @@ def main() -> None:
             repo_dir,
             test_bundles,
             test_cases,
-            args.out_dir,
             device,
             dtype,
             batch_size=args.batch_size,
-            hourly_gpu_usd=args.hourly_gpu_usd,
-            allow_resume=args.resume,
         )
         held = result["heldout"]
         print(

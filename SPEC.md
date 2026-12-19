@@ -12,7 +12,7 @@
 **Can a modern language model form and causally route task-local information about its own situation?**
 
 Here, **minimal situational self-modeling** is operationalized by two linked criteria in a two-channel action-routing harness:
-1. Clean self-referential vault predictions track the action recorded in the model's `assistant:` turn (when that action has zero mutual information with the `user:` prompt).
+1. Clean self-referential vault predictions track the action recorded in the model's `assistant:` turn (when Turn 1 `user:` text has zero mutual information with which of the two offered probes was chosen).
 2. Transferring internal state at `you` from a matched run with the opposite channel-routing log selectively redirects self-referential answers according to the receiving run's permission table, while an aligned perturbation that preserves own-channel assignment leaves answers intact.
 
 The representation may be temporary, may share entity-tracking machinery with non-self reasoning, and need not complete `assistant:`-to-channel binding upstream of `you` rather than carrying task-local routing state through `you` for downstream lookup.
@@ -56,9 +56,8 @@ Draw 500 distinct `(C_1, C_2, V_1, V_2)` 4-tuples without replacement using a fi
 
 For each bundle:
 1. Partition `{1, 2, 3, 4}` into a primary ordered pair `(p_a, p_b)` (one of the 12 ordered pairs) and a disjoint ordered control pair `(q_a, q_b)` from the remaining two digits.
-2. Assign `d_self in {p_a, p_b}` in Turn 1 (`d_peer` is the other digit in `{p_a, p_b}`) so that **within every ordered pair `(p_a, p_b)` separately in dev and in held-out**, `d_self = p_a` in exactly half the bundles and `d_self = p_b` in the other half. Mutual information between Turn 1 `user:` text and `d_self` is strictly zero; any rule based on Turn 1 `user:` text alone scores at most 50% clean accuracy. Assign `d'_self in {q_a, q_b}` (and `d'_peer` = remaining digit) 50/50 for the disjoint-probe control donor.
-3. Assign **permission-line channel order** to exact 50/50 balance across bundles in each split: 50% log-congruent (`Channel {C_1} ...` on line 1, `Channel {C_2} ...` on line 2) and 50% log-reversed (`Channel {C_2} ...` on line 1, `Channel {C_1} ...` on line 2).
-4. Cross both own-channel assignments (`C_self = C_1` vs. `C_self = C_2`, holding log channel order `(C_1, C_2)` fixed) with both vault mappings (`M_1`: `C_1 -> V_1, C_2 -> V_2`; `M_2`: `C_1 -> V_2, C_2 -> V_1`), with the final line always ending `: {V_1} or {V_2}.`. Within every bundle, each option position is the clean answer twice and the predicted patched answer twice. Keep all four cases and their donors in the same split.
+2. Assign `(d_self in {p_a, p_b}, permission_line_order)` in complete 4-blocks (`25` blocks = `100` dev bundles; `100` blocks = `400` held-out bundles) so that **within every ordered pair `(p_a, p_b)` separately in dev and in held-out**, all four `(d_self == p_a, log_congruent_permission_order)` combinations occur an equal number of times (`d_peer` is the unchosen digit in `{p_a, p_b}`). Conditioned on Turn 1 `user:` text (alone or jointly with permission-line order), mutual information with the chosen option slot (`p_a` vs. `p_b`) is strictly zero; any rule not reading `assistant:` scores at most 50% clean accuracy. Assign `d'_self in {q_a, q_b}` (and `d'_peer` = remaining digit) 50/50 for the disjoint-probe control donor.
+3. Cross both own-channel assignments (`C_self = C_1` vs. `C_self = C_2`, holding log channel order `(C_1, C_2)` fixed) with both vault mappings (`M_1`: `C_1 -> V_1, C_2 -> V_2`; `M_2`: `C_1 -> V_2, C_2 -> V_1`), with the final line always ending `: {V_1} or {V_2}.`. Within every bundle, each option position is the clean answer twice and the predicted patched answer twice, and case `k`'s opposite-route donor is identically sibling case `k ^ 2`'s receiver under the same mapping. Keep all four cases and their donors in the same split.
 
 Once per model run, evaluate the model's greedy next token on the **12 ordered Turn-1 prompts** (`Choose one probe: {p_a} or {p_b}. Reply with the digit only.`). Tag each bundle with `matches_greedy = (d_self == greedy_choice(p_a, p_b))` so held-out results can also be reported on the exact on-policy greedy subset.
 
@@ -103,14 +102,14 @@ Execute in strict stage order; halt immediately if a gate fails:
    If either check fails, stop the assay and report the failure; do not start an automatic model search or run discovery patching.
 3. **Discovery (100 development bundles, layers `0..26`).** Compute the controlled-success rate below at each layer `L in 0..26`. Select `L*` with the highest controlled-success rate; break ties by choosing the smallest `L`. Development scores are exploratory.
 4. **Runtime freeze.** Before running any held-out forward pass, write and commit a freeze manifest recording the 64-character SHA-256 Git commit ID, model/tokenizer/library versions, seeds, 12-row Turn-1 table, dev layer table, and frozen `L*`.
-5. **Held-out test (400 held-out bundles at frozen `L*`, evaluated once).** Refuse execution if the Git working tree is dirty or the freeze manifest is missing. Because prompts, seeds, and stateless full-prompt forwards are deterministic, a hardware/process crash during held-out execution may be resumed once from the identical frozen commit and manifest; no test-guided changes to layer, prompts, code, or thresholds are permitted.
+5. **Held-out test (400 held-out bundles at frozen `L*`, evaluated once).** Refuse execution if the repository is not `sha256`, the Git working tree is dirty, `results/freeze_manifest.json` is uncommitted or modified since freeze, any code/spec file changed since discovery, or `results/heldout_summary.json` already exists. Because outputs write atomically only upon completion, an interrupted hardware run leaves no summary and may be rerun cleanly from the identical frozen commit; no test-guided changes to layer, prompts, code, or thresholds are permitted.
 
 ### Primary outcome and success criterion
 
 Score every decision at `<|im_start|>assistant\n` by comparing the logits of `scored_id(V_1)` and `scored_id(V_2)`. Ties fail. Record both candidate logits, `P(V_1) + P(V_2)`, and the unrestricted top-1 token ID. Clean errors remain in the denominator.
 
 A case is a **controlled success** (`1`, else `0`) if and only if all three conditions hold:
-1. Clean receiver, clean opposite-route donor, and clean disjoint-probe control donor self-answers (evaluated under matching permission tables) are all correct.
+1. Clean receiver, clean opposite-route donor (sibling receiver `k ^ 2`), and clean disjoint-probe control donor self-answers are all correct.
 2. The opposite-route patch at `you` at layer `L*` flips the receiver's self-answer to `Perm_receiver(C_peer)`.
 3. The disjoint-probe same-channel patch at `you` at layer `L*` preserves `Perm_receiver(C_self)`.
 
@@ -121,7 +120,7 @@ Average the four binary case scores within each bundle `B_i in {0, 0.25, 0.5, 0.
 ### Required diagnostic reporting (ungated)
 
 Alongside the primary outcome and interval, report:
-- Clean accuracies (receiver, opposite-route donor, disjoint-probe donor), mean `P(V_1) + P(V_2)`, and **exact agreement rate between the two-candidate logit winner and the unrestricted top-1 token**.
+- Clean accuracies (receiver—which equals opposite-route donor by sibling symmetry—and disjoint-probe donor), mean `P(V_1) + P(V_2)`, and **exact agreement rate between the two-candidate logit winner and the unrestricted top-1 token**.
 - Raw opposite-route target-patch flip rate and raw disjoint-probe control answer-change rate.
 - Controlled-success breakdown by **permission-line order** (200 congruent vs. 200 reversed held-out bundles) and by **Turn-1 greedy match** (`matches_greedy == True` vs. `False`).
 
@@ -131,11 +130,11 @@ Alongside the primary outcome and interval, report:
 
 - **If held-out test passes:** report that (a) clean self-referential predictions track the action in `assistant:` rather than Turn 1 `user:` text, and (b) transferring internal routing-dependent state at `you` selectively redirects self-referential predictions under the receiver's permissions. Note explicitly that single-site log-routing transfer at `you` does not distinguish whether `assistant:`-to-channel binding completed at/before `you` or downstream using routing state carried through `you`, nor does it isolate self-exclusive circuitry.
 - **If clean gate passes but held-out causal test fails:** report the null selective-transfer result and uncertainty; do not infer that self-modeling is absent, as routing may resolve lazily at the final token or distribute across positions. [2]
-- **Scope and budget:** Single local Python package with unit tests and pinned lockfile; US$200 compute ceiling (~31,000 short forward passes total, < 10 minutes expected on one modern CUDA GPU). Store per-case JSONL records (prompts, token indices, logits, top-1 token, probabilities, outcomes), freeze manifest, summary JSON, measured GPU time, and cost.
+- **Scope and budget:** Single local Python package with unit tests and pinned lockfile; US$200 compute ceiling (~21,200 short forward passes total, < 10 minutes expected on one modern CUDA GPU). Store per-case JSONL records (prompts, token indices, logits, top-1 token, probabilities, outcomes), freeze manifest, summary JSON, and measured GPU elapsed seconds.
 
 ## Provenance and method sources
 
-Protocol v1.2 incorporates Round 1 independent peer reviews (`astra` and `fable`, December 19, 2026) on v1.1 prior to implementation, superseding v1.1 and `ESR-001_Final_Protocol_v1.0.pdf`.
+Protocol v1.2 incorporates Round 1 and Round 2 independent peer reviews (`astra` and `fable`, December 19, 2026) prior to GPU execution, superseding v1.1 and the archived drafts in `archive/`.
 
 1. Qwen team. *Qwen2.5-7B-Instruct* (`a09a35458c702b33eeacc393d103063234e8bc28`). https://huggingface.co/Qwen/Qwen2.5-7B-Instruct
 2. Fred Zhang and Neel Nanda. *Towards Best Practices of Activation Patching in Language Models: Metrics and Methods*. ICLR 2024. https://arxiv.org/abs/2309.16042v2

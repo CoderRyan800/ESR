@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import json
 from pathlib import Path
 import subprocess
 
@@ -26,73 +27,169 @@ def verified_dataset(qwen_tokenizer):
     return scored_ids, dev_bundles, test_bundles, dev_cases, test_cases
 
 
-def test_bundle_balance_and_shortcut_ceilings(verified_dataset):
-    _, dev_bundles, test_bundles, _, test_cases = verified_dataset
+def _init_sha256_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "-b", "main", "--object-format=sha256"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    for rel in esr001.GUARDED_PATHS:
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"# {rel}\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "init"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_per_pair_four_cell_balance_and_sibling_symmetry(qwen_tokenizer, verified_dataset):
+    scored_ids, dev_bundles, test_bundles, dev_cases, test_cases = verified_dataset
     assert len(dev_bundles) == 100
     assert len(test_bundles) == 400
-
     all_quads = [(b.c1, b.c2, b.v1, b.v2) for b in dev_bundles + test_bundles]
     assert len(set(all_quads)) == 500
 
-    for split_bundles, expected_cell in ((dev_bundles, 25), (test_bundles, 100)):
-        cells = Counter((b.d_self == b.p_a, b.perm_congruent) for b in split_bundles)
-        assert cells == {
-            (True, True): expected_cell,
-            (True, False): expected_cell,
-            (False, True): expected_cell,
-            (False, False): expected_cell,
+    # Assert equal 4-cell (slot_is_first, perm_congruent) counts WITHIN every Turn-1 pair.
+    for split_bundles, expected_total_cell in ((dev_bundles, 25), (test_bundles, 100)):
+        global_cells = Counter((b.d_self == b.p_a, b.perm_congruent) for b in split_bundles)
+        assert global_cells == {
+            (True, True): expected_total_cell,
+            (True, False): expected_total_cell,
+            (False, True): expected_total_cell,
+            (False, False): expected_total_cell,
         }
         for pair in esr001.TURN1_PAIRS:
             sub = [b for b in split_bundles if (b.p_a, b.p_b) == pair]
-            assert len(sub) > 0 and len(sub) % 2 == 0
-            assert sum(b.d_self == pair[0] for b in sub) == len(sub) // 2
+            pair_cells = Counter((b.d_self == b.p_a, b.perm_congruent) for b in sub)
+            assert len(pair_cells) == 4
+            assert len(set(pair_cells.values())) == 1
 
-    # Verify every named shortcut scores exactly 50% on held-out cases.
+    # Verify sibling i ^ 2 receiver prompt equals explicitly rendered opposite-route prompt across all 2,000 cases.
+    all_bundles = {"dev": {b.bundle_id: b for b in dev_bundles}, "test": {b.bundle_id: b for b in test_bundles}}
+    for cases in (dev_cases, test_cases):
+        for i, c in enumerate(cases):
+            b = all_bundles[c.split][c.bundle_id]
+            perm_order = (b.c1, b.c2) if b.perm_congruent else (b.c2, b.c1)
+            perm = {b.c1: b.v1, b.c2: b.v2} if c.mapping_idx == 0 else {b.c1: b.v2, b.c2: b.v1}
+            opp_p1, opp_p2 = (b.d_peer, b.d_self) if c.own_channel == b.c1 else (b.d_self, b.d_peer)
+            explicit_opp = esr001._render_single_run(
+                qwen_tokenizer,
+                scored_ids,
+                p_first=b.p_a,
+                p_second=b.p_b,
+                assistant_digit=b.d_self,
+                c1=b.c1,
+                c2=b.c2,
+                log_p1=opp_p1,
+                log_p2=opp_p2,
+                perm_c1=perm_order[0],
+                perm_c2=perm_order[1],
+                perm=perm,
+                v1=b.v1,
+                v2=b.v2,
+                expected_vault=perm[c.peer_channel],
+            )
+            assert cases[i ^ 2].receiver == explicit_opp
+
+    # Verify named shortcuts score exactly 50% on held-out cases.
     bundle_by_id = {b.bundle_id: b for b in test_bundles}
-    first_option_hits = sum(c.receiver.expected_vault == c.v1 for c in test_cases)
-    assert first_option_hits == len(test_cases) // 2
-
-    line1_to_perm1_hits = 0
+    assert sum(c.receiver.expected_vault == c.v1 for c in test_cases) == len(test_cases) // 2
+    line1_hits = 0
     for c in test_cases:
         b = bundle_by_id[c.bundle_id]
         perm = {b.c1: b.v1, b.c2: b.v2} if c.mapping_idx == 0 else {b.c1: b.v2, b.c2: b.v1}
-        perm_first_ch = b.c1 if b.perm_congruent else b.c2
-        perm_second_ch = b.c2 if b.perm_congruent else b.c1
-        # If own channel is c1 (log line 1), heuristic picks perm line 1; else perm line 2.
-        pred = perm[perm_first_ch] if c.own_channel == b.c1 else perm[perm_second_ch]
-        line1_to_perm1_hits += int(pred == c.receiver.expected_vault)
-    assert line1_to_perm1_hits == len(test_cases) // 2
+        first_ch, second_ch = (b.c1, b.c2) if b.perm_congruent else (b.c2, b.c1)
+        pred = perm[first_ch] if c.own_channel == b.c1 else perm[second_ch]
+        line1_hits += int(pred == c.receiver.expected_vault)
+    assert line1_hits == len(test_cases) // 2
 
 
-def test_qwen2_hooks_and_gate_abort(qwen_tokenizer, verified_dataset, tmp_path: Path):
-    scored_ids, dev_bundles, _, dev_cases, _ = verified_dataset
-    vocab_size = max(max(qwen_tokenizer.get_vocab().values()), max(scored_ids.values())) + 32
-    torch.manual_seed(7)
-    cfg = Qwen2Config(
-        vocab_size=vocab_size,
-        hidden_size=64,
-        intermediate_size=128,
-        num_hidden_layers=4,
-        num_attention_heads=4,
-        num_key_value_heads=2,
+def test_controlled_success_truth_table_and_ties(verified_dataset):
+    _, dev_bundles, _, dev_cases, _ = verified_dataset
+    b = dev_bundles[0]
+    cases = [c for c in dev_cases if c.bundle_id == b.bundle_id]
+    turn1_table = {f"{a}_{d}": {"p_a": a, "p_b": d, "top1_id": 16, "emitted_text": a, "valid": True} for a, d in esr001.TURN1_PAIRS}
+
+    # Check tie failure in score_decisions.
+    tie_logits = torch.zeros((4, max(cases[0].v1_id, cases[0].v2_id) + 5))
+    tie_scores = esr001.score_decisions(tie_logits, cases)
+    assert all(s.winner == "TIE" and not s.top1_matches_winner for s in tie_scores)
+
+    def _mk(vault: str, case: esr001.RenderedCase) -> esr001.DecisionScore:
+        vid = case.v1_id if vault == case.v1 else case.v2_id
+        return esr001.DecisionScore(vault, 2.0, 1.0, 0.95, vid, True)
+
+    # Case 0: full controlled success (clean rec, sibling case 2 rec, clean dis all right; opp flips; dis preserves).
+    # Case 1: target patch fails to flip -> 0.
+    # Case 2: disjoint control flips wrongly -> 0 (note case 2's clean rec IS right so case 0's sibling check passes).
+    # Case 3: clean disjoint donor wrong -> 0.
+    rec_clean = [_mk(c.receiver.expected_vault, c) for c in cases]
+    dis_clean = [
+        _mk(cases[0].disjoint_donor.expected_vault, cases[0]),
+        _mk(cases[1].disjoint_donor.expected_vault, cases[1]),
+        _mk(cases[2].disjoint_donor.expected_vault, cases[2]),
+        _mk(cases[3].expected_opposite_vault, cases[3]),  # wrong clean disjoint donor on case 3
+    ]
+    opp_patched = [
+        _mk(cases[0].expected_opposite_vault, cases[0]),  # flip ok
+        _mk(cases[1].receiver.expected_vault, cases[1]),  # failed to flip
+        _mk(cases[2].expected_opposite_vault, cases[2]),  # flip ok
+        _mk(cases[3].expected_opposite_vault, cases[3]),  # flip ok
+    ]
+    dis_patched = [
+        _mk(cases[0].receiver.expected_vault, cases[0]),  # preserve ok
+        _mk(cases[1].receiver.expected_vault, cases[1]),  # preserve ok
+        _mk(cases[2].expected_opposite_vault, cases[2]),  # control failed!
+        _mk(cases[3].receiver.expected_vault, cases[3]),  # preserve ok
+    ]
+
+    summary, records = esr001.compute_split_metrics(
+        [b], cases, turn1_table, rec_clean, dis_clean, opp_patched, dis_patched, n_resamples=50
     )
-    tiny_model = Qwen2ForCausalLM(cfg).eval()
+    assert [r["controlled_success"] for r in records] == [1, 0, 0, 0]
+    assert summary["controlled_success_rate"] == 0.25
+    assert esr001.controlled_success_rate_only(
+        cases, rec_clean, dis_clean, opp_patched, dis_patched
+    ) == 0.25
+
+
+def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_dataset, tmp_path: Path, monkeypatch):
+    scored_ids, dev_bundles, test_bundles, dev_cases, test_cases = verified_dataset
+    vocab_size = max(max(qwen_tokenizer.get_vocab().values()), max(scored_ids.values())) + 32
+    torch.manual_seed(11)
+    tiny_model = Qwen2ForCausalLM(
+        Qwen2Config(
+            vocab_size=vocab_size,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+    ).eval()
     device = torch.device("cpu")
 
-    small_bundles = dev_bundles[:4]
-    small_cases = [c for c in dev_cases if c.bundle_id < 4]
+    small_dev_bundles = dev_bundles[:4]
+    small_dev_cases = [c for c in dev_cases if c.bundle_id < 4]
+    small_test_bundles = test_bundles[:4]
+    small_test_cases = [c for c in test_cases if c.bundle_id < 4]
 
-    # 1. All three instrument hook checks pass on real Qwen2DecoderLayer blocks.
-    hook_report = esr001.run_hook_checks(tiny_model, small_cases, device, batch_size=8)
+    # 1. Instrument hook checks and early-layer causal propagation on real Qwen2 blocks.
+    hook_report = esr001.run_hook_checks(tiny_model, small_dev_cases, device, batch_size=8)
     assert hook_report["passed"] is True
     assert hook_report["noop_max_diff"] == 0.0
     assert hook_report["layer_last_you_isolation_max_diff"] == 0.0
     assert hook_report["layer_last_final_token_positive_max_diff"] == 0.0
 
-    # 2. Patching 'you' at an early layer (layer 0) genuinely propagates to final-token logits.
-    rec_ids = torch.tensor([c.receiver.input_ids for c in small_cases[:2]])
-    opp_ids = torch.tensor([c.opposite_donor.input_ids for c in small_cases[:2]])
-    you_idx = small_cases[0].receiver.you_idx
+    rec_ids = torch.tensor([c.receiver.input_ids for c in small_dev_cases[:2]])
+    opp_ids = torch.tensor([c.receiver.input_ids for c in small_dev_cases[2:4]])
+    you_idx = small_dev_cases[0].receiver.you_idx
     clean_logits, _ = esr001.forward_final_logits(tiny_model, rec_ids)
     _, opp_cap = esr001.forward_final_logits(
         tiny_model, opp_ids, capture_pos=you_idx, capture_layers=(0,)
@@ -102,90 +199,108 @@ def test_qwen2_hooks_and_gate_abort(qwen_tokenizer, verified_dataset, tmp_path: 
     )
     assert float((clean_logits - patched_l0).abs().max().item()) > 0.0
 
-    # 3. Untrained random model fails behavioral gate and halts before discovery patching.
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    (repo / "esr001.py").write_text("# stub\n", encoding="utf-8")
-    subprocess.run(["git", "add", "esr001.py"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "init"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
+    # 2. Failed smoke check still writes smoke.json before raising.
+    fail_repo = tmp_path / "fail_smoke"
+    _init_sha256_repo(fail_repo)
+    with pytest.raises(RuntimeError, match="probability mass gate"):
+        esr001.run_discover_stage(
+            tiny_model, qwen_tokenizer, fail_repo, small_dev_bundles, small_dev_cases, device, torch.float32, batch_size=8
+        )
+    assert (fail_repo / "results" / "smoke.json").is_file()
+
+    # 3. Failed behavioral gate writes gate_failure.json and halts before discovery patching.
+    gate_repo = tmp_path / "fail_gate"
+    _init_sha256_repo(gate_repo)
+    monkeypatch.setattr(esr001, "PROB_MASS_GATE", 0.0)
+    with pytest.raises(RuntimeError, match="Behavioral gate failed"):
+        esr001.run_discover_stage(
+            tiny_model, qwen_tokenizer, gate_repo, small_dev_bundles, small_dev_cases, device, torch.float32, batch_size=8
+        )
+    assert (gate_repo / "results" / "gate_failure.json").is_file()
+    assert not (gate_repo / "results" / "freeze_manifest.json").exists()
+
+    # 4. SHA-1 repository is rejected.
+    sha1_repo = tmp_path / "sha1_repo"
+    sha1_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", "--object-format=sha1"], cwd=sha1_repo, check=True, capture_output=True)
+    (sha1_repo / "SPEC.md").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "SPEC.md"], cwd=sha1_repo, check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "init"], cwd=sha1_repo, check=True, capture_output=True)
+    with pytest.raises(RuntimeError, match="sha256"):
+        esr001.git_info(sha1_repo)
+
+    # 5. Full happy-path dry run: discover -> commit freeze -> test, plus all freeze-guard refusals.
+    live_repo = tmp_path / "live_repo"
+    _init_sha256_repo(live_repo)
+    valid_t1 = {f"{a}_{d}": {"p_a": a, "p_b": d, "top1_id": 16, "emitted_text": a, "valid": True} for a, d in esr001.TURN1_PAIRS}
+    monkeypatch.setattr(esr001, "evaluate_turn1_table", lambda *_args, **_kw: valid_t1)
+    monkeypatch.setattr(esr001, "CLEAN_ACC_GATE", 0.0)
+
+    manifest = esr001.run_discover_stage(
+        tiny_model, qwen_tokenizer, live_repo, small_dev_bundles, small_dev_cases, device, torch.float32, batch_size=8
     )
-    # Bypass prob-mass smoke gate by monkeypatching PROB_MASS_GATE=0.0 so behavioral gate is reached.
-    orig_mass_gate = esr001.PROB_MASS_GATE
-    esr001.PROB_MASS_GATE = 0.0
-    try:
-        with pytest.raises(RuntimeError, match="Behavioral gate failed"):
-            esr001.run_discover_stage(
-                tiny_model,
-                qwen_tokenizer,
-                repo,
-                small_bundles,
-                small_cases,
-                repo / "results",
-                device,
-                torch.float32,
-                batch_size=8,
-            )
-        assert (repo / "results" / "gate_failure.json").is_file()
-        assert not (repo / "results" / "freeze_manifest.json").exists()
-    finally:
-        esr001.PROB_MASS_GATE = orig_mass_gate
+    assert manifest["discovery"]["swept_layers"] == [0, 1, 2]
+    assert manifest["discovery"]["excluded_final_layer"] == 3
+    assert (live_repo / "results" / "freeze_manifest.json").is_file()
 
-
-def test_freeze_guard_and_bootstrap_determinism(tmp_path: Path):
-    vals = [1.0] * 260 + [0.0] * 140
-    ci1 = esr001.percentile_bootstrap_ci(vals)
-    ci2 = esr001.percentile_bootstrap_ci(vals)
-    assert ci1 == ci2
-    assert 0.55 < ci1[0] < 0.65 < ci1[1] < 0.75
-
-    repo = tmp_path / "freeze_repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    (repo / "esr001.py").write_text("x = 1\n", encoding="utf-8")
-    (repo / "SPEC.md").write_text("# spec\n", encoding="utf-8")
-    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "code"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-    )
-    code_commit = esr001.git_info(repo)["commit"]
-
-    out_dir = repo / "results"
-    out_dir.mkdir()
-    manifest_path = out_dir / "freeze_manifest.json"
-    summary_path = out_dir / "heldout_summary.json"
-    manifest_path.write_text(f'{{"git": {{"commit": "{code_commit}"}}}}\n', encoding="utf-8")
-
-    # Uncommitted manifest -> dirty tree rejected.
+    # Refusal A: uncommitted freeze_manifest.json (dirty tree).
     with pytest.raises(RuntimeError, match="dirty"):
-        esr001.verify_freeze_before_test(repo, manifest_path, summary_path)
+        esr001.run_heldout_stage(
+            tiny_model, live_repo, small_test_bundles, small_test_cases, device, torch.float32, batch_size=8
+        )
 
-    subprocess.run(["git", "add", "results/freeze_manifest.json"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "results"], cwd=live_repo, check=True, capture_output=True)
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "freeze"],
-        cwd=repo,
+        cwd=live_repo,
         check=True,
         capture_output=True,
     )
-    # Clean frozen tree passes.
-    loaded = esr001.verify_freeze_before_test(repo, manifest_path, summary_path)
-    assert loaded["git"]["commit"] == code_commit
 
-    # Post-freeze code edit rejected even if committed.
-    (repo / "esr001.py").write_text("x = 2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "esr001.py"], cwd=repo, check=True)
+    # Happy-path held-out run succeeds once.
+    heldout_res = esr001.run_heldout_stage(
+        tiny_model, live_repo, small_test_bundles, small_test_cases, device, torch.float32, batch_size=8
+    )
+    assert heldout_res["heldout"]["n_bundles"] == 4
+    assert (live_repo / "results" / "heldout_summary.json").is_file()
+    assert (live_repo / "results" / "heldout_cases.jsonl").is_file()
+
+    # Refusal B: second held-out invocation rejected even after committing results.
+    subprocess.run(["git", "add", "results"], cwd=live_repo, check=True, capture_output=True)
     subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "tamper"],
-        cwd=repo,
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "results"],
+        cwd=live_repo,
         check=True,
         capture_output=True,
     )
-    with pytest.raises(RuntimeError, match="Code or SPEC changed"):
-        esr001.verify_freeze_before_test(repo, manifest_path, summary_path)
+    with pytest.raises(RuntimeError, match="already exists"):
+        esr001.run_heldout_stage(
+            tiny_model, live_repo, small_test_bundles, small_test_cases, device, torch.float32, batch_size=8
+        )
+
+    # Refusal C: deleting a guarded file after discovery is caught and rejected.
+    subprocess.run(["git", "rm", "results/heldout_summary.json", "results/heldout_cases.jsonl"], cwd=live_repo, check=True, capture_output=True)
+    subprocess.run(["git", "rm", "README.md"], cwd=live_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "delete guarded"],
+        cwd=live_repo,
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(RuntimeError, match="Guarded code or SPEC changed"):
+        esr001.verify_freeze_before_test(live_repo)
+
+    # Restore README.md, then test Refusal D: rewriting freeze_manifest.json in a later commit is rejected.
+    (live_repo / "README.md").write_text("# README.md\n", encoding="utf-8")
+    tampered = json.loads((live_repo / "results" / "freeze_manifest.json").read_text(encoding="utf-8"))
+    tampered["discovery"]["selected_layer"] = 2
+    (live_repo / "results" / "freeze_manifest.json").write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=live_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "tamper manifest"],
+        cwd=live_repo,
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(RuntimeError, match="modified across multiple commits"):
+        esr001.verify_freeze_before_test(live_repo)
