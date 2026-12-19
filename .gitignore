@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+._*
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets / local environment variables
+.env
+.env.*
+
+# Local Hugging Face / large model weight caches (re-downloadable)
+hf_cache/
+*.safetensors
+*.gguf
