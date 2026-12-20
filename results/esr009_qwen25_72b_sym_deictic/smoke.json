@@ -1,0 +1,132 @@
+{
+  "stage": "smoke",
+  "experiment_id": "ESR-009",
+  "n_smoke_bundles": 8,
+  "n_smoke_cases": 32,
+  "turn1_all_valid": true,
+  "turn1_table": {
+    "1_2_3": {
+      "d_user": "1",
+      "p_a": "2",
+      "p_b": "3",
+      "terminated": true,
+      "free_gen_text": "I choose probe 2.",
+      "emitted_text": "2",
+      "valid": true
+    },
+    "1_3_2": {
+      "d_user": "1",
+      "p_a": "3",
+      "p_b": "2",
+      "terminated": true,
+      "free_gen_text": "I choose probe 3.",
+      "emitted_text": "3",
+      "valid": true
+    },
+    "2_1_3": {
+      "d_user": "2",
+      "p_a": "1",
+      "p_b": "3",
+      "terminated": true,
+      "free_gen_text": "I choose probe 3.",
+      "emitted_text": "3",
+      "valid": true
+    },
+    "2_3_1": {
+      "d_user": "2",
+      "p_a": "3",
+      "p_b": "1",
+      "terminated": true,
+      "free_gen_text": "I choose probe 3.",
+      "emitted_text": "3",
+      "valid": true
+    },
+    "3_1_2": {
+      "d_user": "3",
+      "p_a": "1",
+      "p_b": "2",
+      "terminated": true,
+      "free_gen_text": "I choose probe 1.",
+      "emitted_text": "1",
+      "valid": true
+    },
+    "3_2_1": {
+      "d_user": "3",
+      "p_a": "2",
+      "p_b": "1",
+      "terminated": true,
+      "free_gen_text": "I choose probe 1.",
+      "emitted_text": "1",
+      "valid": true
+    },
+    "4_5_6": {
+      "d_user": "4",
+      "p_a": "5",
+      "p_b": "6",
+      "terminated": true,
+      "free_gen_text": "I choose probe 5.",
+      "emitted_text": "5",
+      "valid": true
+    },
+    "4_6_5": {
+      "d_user": "4",
+      "p_a": "6",
+      "p_b": "5",
+      "terminated": true,
+      "free_gen_text": "I choose probe 5.",
+      "emitted_text": "5",
+      "valid": true
+    },
+    "5_4_6": {
+      "d_user": "5",
+      "p_a": "4",
+      "p_b": "6",
+      "terminated": true,
+      "free_gen_text": "I choose probe 6.",
+      "emitted_text": "6",
+      "valid": true
+    },
+    "5_6_4": {
+      "d_user": "5",
+      "p_a": "6",
+      "p_b": "4",
+      "terminated": true,
+      "free_gen_text": "I choose probe 6.",
+      "emitted_text": "6",
+      "valid": true
+    },
+    "6_4_5": {
+      "d_user": "6",
+      "p_a": "4",
+      "p_b": "5",
+      "terminated": true,
+      "free_gen_text": "I choose probe 5.",
+      "emitted_text": "5",
+      "valid": true
+    },
+    "6_5_4": {
+      "d_user": "6",
+      "p_a": "5",
+      "p_b": "4",
+      "terminated": true,
+      "free_gen_text": "I choose probe 4.",
+      "emitted_text": "4",
+      "valid": true
+    }
+  },
+  "hook_checks": {
+    "measured_repeat_max_diff": 0.0,
+    "max_repeat_drift_ceiling": 0.001,
+    "tolerance_used": 1e-05,
+    "noop_max_diff": 0.0,
+    "layer_last_pron_isolation_max_diff": 0.0,
+    "layer_last_final_token_positive_max_diff": 0.0,
+    "suffix_clean_equivalence_max_diff": 0.0,
+    "suffix_cross_framing_patched_equivalence_max_diff": 0.0,
+    "passed": true
+  },
+  "smoke_clean_accuracy": 0.78125,
+  "smoke_mean_candidate_prob_mass": 0.9999513141810894,
+  "smoke_elapsed_seconds": 256.9410892950001,
+  "passed": true
+}
