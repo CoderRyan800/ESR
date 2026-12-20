@@ -7,7 +7,7 @@ Five checkpoints across three parameter sizes (`7B`, `32B`, `72B`) and three mod
 ## Repository Layout
 
 - **[REPORT.md](REPORT.md)** — Plain-English narrative, complete `ESR-001`–`ESR-007` results tables, exploratory 79-layer logit-shift diagnostics, caveats, and untested routing hypotheses.
-- **[NEXT_EXPERIMENTS.md](NEXT_EXPERIMENTS.md)** — Detailed plain-English and technical designs for the next experimental phase (`Experiment A` attention-mask knockout, `Experiment B` two-actor cross-story `SELF vs. OTHER` switch, and `Experiment C` `2 × 2` deictic `"I" ↔ "you"` Pronoun Mirror Test).
+- **[NEXT_EXPERIMENTS.md](NEXT_EXPERIMENTS.md)** — Peer-reviewed next-phase experimental roadmap (`Design 1` attention-mask knockout, `Design 2` third-person referee switch, and `Design 3` `2 × 2` deictic `"I" ↔ "you"` Pronoun Mirror Test for `ESR-008`).
 - **[SPEC.md](SPEC.md)** — Frozen Protocol v1.3 specification (`ESR-007`, building on `ESR-001`–`ESR-006`).
 - `esr001.py` — Single-file dataset builder, tokenizer verifier, activation-patching runner, freeze guard, and bootstrap analyzer.
 - `tests/test_esr001.py` — Unit test suite (500-bundle tokenization, 4-cell balance, sibling donor symmetry, hook/suffix equivalence, and SHA-256 freeze guards).
