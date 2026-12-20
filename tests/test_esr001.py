@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from accelerate.hooks import AlignDevicesHook, add_hook_to_module
 import pytest
 import torch
 from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
@@ -212,6 +213,27 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         tiny_model, rec_ids, patch_layer=0, patch_pos=you_idx, donor_vecs=opp_cap[0]
     )
     assert float((clean_logits - patched_l0).abs().max().item()) > 0.0
+
+    # 1b. Verify evaluate_all_patched_layers_fast is bit-for-bit identical to evaluate_patched_layer
+    # even when accelerate's AlignDevicesHook is attached to every decoder block.
+    hooked_model = Qwen2ForCausalLM(tiny_model.config).eval()
+    hooked_model.load_state_dict(tiny_model.state_dict())
+    for lyr in hooked_model.model.layers:
+        add_hook_to_module(lyr, AlignDevicesHook(execution_device=device))
+    assert hasattr(hooked_model.model.layers[0], "_old_forward")
+
+    _, _, opp_bank, dis_bank = esr001.evaluate_clean_cases(
+        hooked_model, small_dev_cases, device, capture_layers=(0, 1, 2), batch_size=8
+    )
+    fast_all = esr001.evaluate_all_patched_layers_fast(
+        hooked_model, small_dev_cases, (0, 1, 2), opp_bank, dis_bank, device, batch_size=8
+    )
+    for l_idx in (0, 1, 2):
+        ref_opp, ref_dis = esr001.evaluate_patched_layer(
+            hooked_model, small_dev_cases, l_idx, opp_bank[l_idx], dis_bank[l_idx], device, batch_size=8
+        )
+        assert fast_all[l_idx][0] == ref_opp
+        assert fast_all[l_idx][1] == ref_dis
 
     # 2. Failed smoke check still writes smoke.json before raising.
     fail_repo = tmp_path / "fail_smoke"

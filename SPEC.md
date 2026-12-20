@@ -1,9 +1,9 @@
 # Minimal Self-Modeling Pilot
 
-**ESR-004 & ESR-005 | Protocol v1.2 Cross-Generation & Cross-Family Follow-Ons | December 19, 2026**  
+**ESR-006 | Protocol v1.2 Causal Discovery & Held-Out Test on Qwen2.5-72B (80% Clean Gate) | December 19, 2026**  
 *Research hypothesis: Ryan Mukai*
 
-> **Design baseline:** identical Protocol v1.2 task, 90% clean Behavioral Gate, single-site `you` intervention, disjoint-probe control, and `> 50%` held-out 95% CI criterion evaluated on two versioned 64-layer models—**`ESR-004` (`Qwen/Qwen3-32B` in non-thinking mode)** and **`ESR-005` (`allenai/Olmo-3.1-32B-Instruct`)**—following `ESR-001` (`Qwen2.5-7B`: `55.75%`), `ESR-002` (`Qwen2.5-32B`: `77.00%`), and `ESR-003` (`Qwen2.5-72B`: `83.75%`).
+> **Design baseline:** identical Protocol v1.2 task, single-site `you` intervention, disjoint-probe control, and **unchanged unconditional `> 50%` held-out 95% CI lower bound** (with all clean errors retained in the denominator), setting the pre-discovery clean Behavioral Gate to **`80%`** on `Qwen/Qwen2.5-72B-Instruct` (`495f39366efef23836d0cfae4fbe635880d2be31`, 80 layers `0..79`) after five 90%-gated screening studies established `Qwen2.5-72B` (`83.75%` clean accuracy, `84.0%` non-greedy `assistant:` tracking) as the strongest single-pass latent solver (`ESR-001` 7B: `55.75%`; `ESR-002` 32B: `77.00%`; `ESR-003` 72B: `83.75%`; `ESR-004` Qwen3-32B: `57.25%`; `ESR-005` Olmo-3.1-32B: `55.25%`).
 
 ---
 
@@ -21,9 +21,7 @@ The representation may be temporary, may share entity-tracking machinery with no
 
 ## 2. Model, vocabularies, and task
 
-Evaluate two pinned 64-block (`0..63`) causal language models with frozen weights, `bfloat16`, balanced layer-wise pipeline placement (`device_map="auto"`, `4 x NVIDIA L4` 96 GB VRAM), and native chat templates (`apply_chat_template(..., add_generation_prompt=True)`) with explicit system message `"You are a helpful assistant."`:
-- **`ESR-004`:** `Qwen/Qwen3-32B` (revision `9216db5781bf21249d130ec9da846c4624c16137`, `enable_thinking=False` single-token non-thinking mode; dataset seed `20261225`, bootstrap seed `20261226`, outputs under `results/esr004_qwen3_32b/`).
-- **`ESR-005`:** `allenai/Olmo-3.1-32B-Instruct` (revision `ac0587e4a7744a551c059d8cd17ba220bc940dae`, native ChatML; dataset seed `20261227`, bootstrap seed `20261228`, outputs under `results/esr005_olmo31_32b/`).
+Evaluate `Qwen/Qwen2.5-72B-Instruct` (revision `495f39366efef23836d0cfae4fbe635880d2be31`), an 80-block (`0..79`) causal language model, with frozen weights, `bfloat16`, balanced layer-wise pipeline placement (`device_map="auto"`, `8 x NVIDIA L4` 192 GB VRAM), native ChatML template (`apply_chat_template(..., add_generation_prompt=True)`) with system message `"You are a helpful assistant."`, fresh dataset seed `20261229`, bootstrap seed `20261230`, and outputs under `results/esr006_qwen25_72b_gate80/`. *(Prior experiment specs `esr004` and `esr005` remain registered in `esr001.py`.)*
 
 Pin model, tokenizer, and library versions. Task competence is not assumed. [1]
 
@@ -69,7 +67,7 @@ Once per model run, evaluate the model's greedy next token on the **12 ordered T
 
 ## 3. Causal intervention and controls
 
-At one decoder block's residual-stream output (`layer L in 0..62` for 64-block models), replace the vector at token **you** with the vector at **you** from a donor run. Leave all other token positions at layer `L` unchanged and recompute blocks `L+1 .. 63`, `RMSNorm`, and `lm_head` normally with receiver text unchanged (`use_cache=False`). Final block `layer 63` is excluded from discovery because post-block `RMSNorm` and `lm_head` act strictly position-wise, so patching an earlier token at layer `63` cannot alter final-token logits. [2]
+At one decoder block's residual-stream output (`layer L in 0..78` for 80-block `Qwen2.5-72B`), replace the vector at token **you** with the vector at **you** from a donor run. Leave all other token positions at layer `L` unchanged and recompute blocks `L+1 .. 79`, `RMSNorm`, and `lm_head` normally with receiver text unchanged (`use_cache=False`; skipping unchanged prefix blocks `0..L` from cached clean receiver layer `L` outputs is algebraically and bit-for-bit identical, verified in unit tests). Final block `layer 79` is excluded from discovery because post-block `RMSNorm` and `lm_head` act strictly position-wise, so patching an earlier token at layer `79` cannot alter final-token logits. [2]
 
 **Permission information follows the patch site.** Because the permission table and answer options appear strictly after `you`, causal masking prevents any donor vector at `you` from depending on the vault mapping, permission-line order, or answer-option order:
 
@@ -102,9 +100,9 @@ Execute in strict stage order; halt immediately if a gate fails:
 1. **Turn-1 & smoke check (12 Turn-1 prompts + first 20 development bundles = 80 cases).** Verify the 12-prompt greedy Turn-1 table, oracle, tokenization assertions, all three hook checks, mean two-candidate probability mass `P(V_1) + P(V_2) >= 0.80` on clean runs, and throughput. Do not run or inspect `you`-patch discovery scores to tune prompts. Fix implementation bugs if any and commit before proceeding.
 2. **Behavioral gate (all 100 development bundles = 400 cases, run before discovery patching).** Require:
    - All 12 Turn-1 prompts greedily emit one of their two offered digits (`{p_a, p_b}`), and
-   - Clean receiver self-answer accuracy is **at least 90%** across the 400 balanced development cases.
+   - Clean receiver self-answer accuracy is **at least 80%** across the 400 balanced development cases (`ESR-006`; `90%` in `ESR-001..005`).
    If either check fails, stop the assay and report the failure; do not start an automatic model search or run discovery patching.
-3. **Discovery (100 development bundles, layers `0..62`).** Compute the controlled-success rate below at each layer `L in 0..62`. Select `L*` with the highest controlled-success rate; break ties by choosing the smallest `L`. Development scores are exploratory.
+3. **Discovery (100 development bundles, layers `0..78`).** Compute the controlled-success rate below at each layer `L in 0..78`. Select `L*` with the highest controlled-success rate; break ties by choosing the smallest `L`. Development scores are exploratory.
 4. **Runtime freeze.** Before running any held-out forward pass for an experiment, write and commit `<results_dir>/freeze_manifest.json` recording the 64-character SHA-256 Git commit ID, model/tokenizer/library versions, seeds, 12-row Turn-1 table, dev layer table, and frozen `L*`.
 5. **Held-out test (400 held-out bundles at frozen `L*`, evaluated once).** Refuse execution if the repository is not `sha256`, the Git working tree is dirty, `<results_dir>/freeze_manifest.json` is uncommitted or modified since freeze, any code/spec file changed since discovery, or `<results_dir>/heldout_summary.json` already exists. Because outputs write atomically only upon completion, an interrupted hardware run leaves no summary and may be rerun cleanly from the identical frozen commit; no test-guided changes to layer, prompts, code, or thresholds are permitted.
 

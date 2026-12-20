@@ -1,11 +1,12 @@
-# ESR-001..005: Minimal Self-Modeling Pilot
+# ESR-001..006: Minimal Self-Modeling Pilot
 
 Implementation of [SPEC.md](SPEC.md) (Protocol v1.2):
 - **ESR-001 (`results/esr001_qwen25_7b/`):** `Qwen/Qwen2.5-7B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.75%` clean accuracy).
 - **ESR-002 (`results/esr002_qwen25_32b/`):** `Qwen/Qwen2.5-32B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`77.00%` clean accuracy: `83.5%` congruent-order, `70.5%` reversed-order).
 - **ESR-003 (`results/esr003_qwen25_72b/`):** `Qwen/Qwen2.5-72B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`83.75%` clean accuracy: `89.5%` congruent-order, `78.0%` reversed-order; `83.5%` greedy-aligned vs `84.0%` non-greedy).
-- **ESR-004 (`results/esr004_qwen3_32b/`):** `Qwen/Qwen3-32B` (`9216db5781bf21249d130ec9da846c4624c16137`, `enable_thinking=False` non-thinking mode, 64 layers).
-- **ESR-005 (`results/esr005_olmo31_32b/`):** `allenai/Olmo-3.1-32B-Instruct` (`ac0587e4a7744a551c059d8cd17ba220bc940dae`, independent open-data family, 64 layers).
+- **ESR-004 (`results/esr004_qwen3_32b/`):** `Qwen/Qwen3-32B` (non-thinking mode) — stopped cleanly at the pre-discovery 90% Behavioral Gate (`57.25%` clean accuracy).
+- **ESR-005 (`results/esr005_olmo31_32b/`):** `allenai/Olmo-3.1-32B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.25%` clean accuracy).
+- **ESR-006 (`results/esr006_qwen25_72b_gate80/`):** `Qwen/Qwen2.5-72B-Instruct` evaluated with an `80%` pre-discovery Behavioral Gate and the unchanged unconditional `> 50%` held-out 95% CI lower bound.
 
 ## Repository layout
 

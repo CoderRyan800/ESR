@@ -1,7 +1,7 @@
 [project]
 name = "esr001"
-version = "4.0.0"
-description = "ESR-001..005 Minimal Self-Modeling Pilot across Qwen2.5, Qwen3, and Olmo-3.1"
+version = "6.0.0"
+description = "ESR-001..006 Minimal Self-Modeling Pilot"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

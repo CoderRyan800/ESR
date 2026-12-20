@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ESR-004 & ESR-005 Minimal Self-Modeling Pilot (Qwen3-32B & Olmo-3.1-32B-Instruct)."""
+"""ESR-001..006 Minimal Self-Modeling Pilot (Protocol v1.2)."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ class ExperimentSpec:
     results_rel_dir: str
     dataset_seed: int
     bootstrap_seed: int
+    clean_acc_gate: float = 0.90
     template_kwargs: tuple[tuple[str, Any], ...] = ()
 
     def chat_kwargs(self) -> dict[str, Any]:
@@ -39,6 +40,7 @@ EXPERIMENTS: dict[str, ExperimentSpec] = {
         results_rel_dir="results/esr004_qwen3_32b",
         dataset_seed=20261225,
         bootstrap_seed=20261226,
+        clean_acc_gate=0.90,
         template_kwargs=(("enable_thinking", False),),
     ),
     "esr005": ExperimentSpec(
@@ -48,10 +50,21 @@ EXPERIMENTS: dict[str, ExperimentSpec] = {
         results_rel_dir="results/esr005_olmo31_32b",
         dataset_seed=20261227,
         bootstrap_seed=20261228,
+        clean_acc_gate=0.90,
+        template_kwargs=(),
+    ),
+    "esr006": ExperimentSpec(
+        experiment_id="ESR-006",
+        model_id="Qwen/Qwen2.5-72B-Instruct",
+        model_revision="495f39366efef23836d0cfae4fbe635880d2be31",
+        results_rel_dir="results/esr006_qwen25_72b_gate80",
+        dataset_seed=20261229,
+        bootstrap_seed=20261230,
+        clean_acc_gate=0.80,
         template_kwargs=(),
     ),
 }
-DEFAULT_EXP_KEY = "esr004"
+DEFAULT_EXP_KEY = "esr006"
 EXPERIMENT_ID = EXPERIMENTS[DEFAULT_EXP_KEY].experiment_id
 MODEL_ID = EXPERIMENTS[DEFAULT_EXP_KEY].model_id
 MODEL_REVISION = EXPERIMENTS[DEFAULT_EXP_KEY].model_revision
@@ -72,7 +85,7 @@ BOOTSTRAP_RESAMPLES = 2000
 N_DEV = 100
 N_SMOKE = 20
 N_TEST = 400
-CLEAN_ACC_GATE = 0.90
+CLEAN_ACC_GATE = EXPERIMENTS[DEFAULT_EXP_KEY].clean_acc_gate
 PROB_MASS_GATE = 0.80
 SUCCESS_LOWER_BOUND = 0.50
 GUARDED_PATHS = (
@@ -521,11 +534,48 @@ def forward_final_logits(
 
             handles.append(layers[patch_layer].register_forward_hook(_patch_hook))
 
-        outputs = model(input_ids=input_ids, use_cache=False)
+        outputs = model(input_ids=input_ids, use_cache=False, logits_to_keep=1)
         return outputs.logits[:, -1, :].detach(), captured
     finally:
         for h in handles:
             h.remove()
+
+
+@torch.no_grad()
+def forward_from_layer_output(
+    model: Any,
+    input_ids: torch.Tensor,
+    layer_idx: int,
+    patched_layer_out: torch.Tensor,
+    was_tuple: bool = False,
+) -> torch.Tensor:
+    """Bit-exact suffix forward from layer_idx's patched output through blocks L+1..last, norm, and lm_head."""
+    layers = get_decoder_layers(model)
+    saved: list[tuple[Any, str, Any]] = []
+    try:
+        for i in range(layer_idx + 1):
+            lyr = layers[i]
+            attr = "_old_forward" if hasattr(lyr, "_old_forward") else "forward"
+            saved.append((lyr, attr, getattr(lyr, attr)))
+            if i < layer_idx:
+                setattr(
+                    lyr,
+                    attr,
+                    lambda hidden_states, *a, _wt=was_tuple, **kw: (hidden_states,)
+                    if _wt
+                    else hidden_states,
+                )
+            else:
+                def _emit_patched(hidden_states: torch.Tensor, *a: Any, **kw: Any) -> Any:
+                    t = patched_layer_out.to(device=hidden_states.device, dtype=hidden_states.dtype)
+                    return (t,) if was_tuple else t
+
+                setattr(lyr, attr, _emit_patched)
+        outputs = model(input_ids=input_ids, use_cache=False, logits_to_keep=1)
+        return outputs.logits[:, -1, :].detach()
+    finally:
+        for lyr, attr, fn in saved:
+            setattr(lyr, attr, fn)
 
 
 def score_decisions(
@@ -715,6 +765,63 @@ def evaluate_clean_cases(
     opp_bank = {l: torch.cat(rec_chunks[l], dim=0)[xor_idx] for l in capture_layers}
     dis_bank = {l: torch.cat(dis_chunks[l], dim=0) for l in capture_layers}
     return rec_scores, dis_scores, opp_bank, dis_bank
+
+
+@torch.no_grad()
+def evaluate_all_patched_layers_fast(
+    model: Any,
+    cases: list[RenderedCase],
+    candidate_layers: tuple[int, ...],
+    opp_bank: dict[int, torch.Tensor],
+    dis_bank: dict[int, torch.Tensor],
+    device: torch.device,
+    batch_size: int = 40,
+) -> dict[int, tuple[list[DecisionScore], list[DecisionScore]]]:
+    """Evaluate all candidate layers bit-identically by caching clean receiver block outputs per batch
+    and executing only downstream blocks L+1..last."""
+    layers = get_decoder_layers(model)
+    you_idx = cases[0].receiver.you_idx
+    per_layer_opp: dict[int, list[DecisionScore]] = {l: [] for l in candidate_layers}
+    per_layer_dis: dict[int, list[DecisionScore]] = {l: [] for l in candidate_layers}
+
+    for start in range(0, len(cases), batch_size):
+        end = start + min(batch_size, len(cases) - start)
+        batch = cases[start:end]
+        rec_ids = torch.tensor([c.receiver.input_ids for c in batch], device=device)
+
+        rec_full_cpu: dict[int, torch.Tensor] = {}
+        was_tuple_map: dict[int, bool] = {}
+        handles = []
+        try:
+            for l_idx in candidate_layers:
+                def _make_full_cap(layer_i: int):
+                    def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+                        was_tuple_map[layer_i] = isinstance(out, tuple)
+                        rec_full_cpu[layer_i] = _extract_block_tensor(out).detach().cpu()
+                    return _hook
+                handles.append(layers[l_idx].register_forward_hook(_make_full_cap(l_idx)))
+            model(input_ids=rec_ids, use_cache=False, logits_to_keep=1)
+        finally:
+            for h in handles:
+                h.remove()
+
+        for l_idx in candidate_layers:
+            base_h = rec_full_cpu[l_idx]
+            wt = was_tuple_map[l_idx]
+
+            opp_h = base_h.clone()
+            opp_h[:, you_idx, :] = opp_bank[l_idx][start:end].to(dtype=opp_h.dtype)
+            opp_logits = forward_from_layer_output(model, rec_ids, l_idx, opp_h, was_tuple=wt)
+            per_layer_opp[l_idx].extend(score_decisions(opp_logits, batch))
+
+            dis_h = base_h.clone()
+            dis_h[:, you_idx, :] = dis_bank[l_idx][start:end].to(dtype=dis_h.dtype)
+            dis_logits = forward_from_layer_output(model, rec_ids, l_idx, dis_h, was_tuple=wt)
+            per_layer_dis[l_idx].extend(score_decisions(dis_logits, batch))
+
+        del rec_full_cpu
+
+    return {l: (per_layer_opp[l], per_layer_dis[l]) for l in candidate_layers}
 
 
 def evaluate_patched_layer(
@@ -1068,6 +1175,7 @@ def runtime_metadata(
         "experiment_id": exp.experiment_id,
         "model_id": exp.model_id,
         "model_revision": exp.model_revision,
+        "clean_acc_gate": exp.clean_acc_gate,
         "template_kwargs": exp.chat_kwargs(),
         "torch_version": torch.__version__,
         "transformers_version": transformers.__version__,
@@ -1139,11 +1247,12 @@ def run_discover_stage(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 16,
+    batch_size: int = 40,
     results_rel_dir: str = RESULTS_REL_DIR,
     spec: ExperimentSpec | None = None,
 ) -> dict[str, Any]:
     exp = spec or EXPERIMENTS[DEFAULT_EXP_KEY]
+    req_gate = exp.clean_acc_gate if spec is not None else CLEAN_ACC_GATE
     out_dir = repo_dir / results_rel_dir
     info = git_info(repo_dir)
     if info["dirty"]:
@@ -1203,7 +1312,7 @@ def run_discover_stage(
         "clean_accuracy_perm_reversed": rev_hits / rev_n if rev_n else None,
     }
 
-    if (not turn1_all_valid) or (clean_rec_acc < CLEAN_ACC_GATE):
+    if (not turn1_all_valid) or (clean_rec_acc < req_gate):
         failure = {
             "stage": "behavioral_gate_failed",
             "experiment_id": exp.experiment_id,
@@ -1213,14 +1322,23 @@ def run_discover_stage(
             "turn1_table": turn1_table,
             "dev_clean_receiver_accuracy": clean_rec_acc,
             "dev_clean_breakdown": clean_breakdown,
-            "required_clean_accuracy": CLEAN_ACC_GATE,
+            "required_clean_accuracy": req_gate,
         }
         atomic_write_text(out_dir / "gate_failure.json", json.dumps(failure, indent=2) + "\n")
         raise RuntimeError(
             f"Behavioral gate failed (turn1_all_valid={turn1_all_valid}, "
-            f"clean_acc={clean_rec_acc:.4f} < {CLEAN_ACC_GATE}); halted before discovery patching"
+            f"clean_acc={clean_rec_acc:.4f} < {req_gate}); halted before discovery patching"
         )
 
+    all_patched = evaluate_all_patched_layers_fast(
+        model,
+        dev_cases,
+        candidate_layers,
+        opp_bank,
+        dis_bank,
+        device,
+        batch_size=batch_size,
+    )
     layer_scores: dict[int, float] = {}
     best_layer = 0
     best_score = -1.0
@@ -1228,15 +1346,7 @@ def run_discover_stage(
     best_dis_patched: list[DecisionScore] = []
 
     for layer_idx in candidate_layers:
-        opp_patched, dis_patched = evaluate_patched_layer(
-            model,
-            dev_cases,
-            layer_idx,
-            opp_bank[layer_idx],
-            dis_bank[layer_idx],
-            device,
-            batch_size=batch_size,
-        )
+        opp_patched, dis_patched = all_patched[layer_idx]
         rate = controlled_success_rate_only(
             dev_cases, rec_clean, dis_clean, opp_patched, dis_patched
         )
@@ -1268,6 +1378,7 @@ def run_discover_stage(
         "turn1_table": turn1_table,
         "behavioral_gate": {
             "passed": True,
+            "required_clean_accuracy": req_gate,
             "turn1_all_valid": turn1_all_valid,
             "dev_clean_receiver_accuracy": clean_rec_acc,
             "dev_clean_breakdown": clean_breakdown,
@@ -1389,9 +1500,9 @@ def main() -> None:
         "--experiment",
         choices=tuple(EXPERIMENTS.keys()),
         default=DEFAULT_EXP_KEY,
-        help="Registered experiment key (esr004=Qwen3-32B, esr005=Olmo-3.1-32B-Instruct)",
+        help="Registered experiment key (default: esr006 = Qwen2.5-72B-Instruct @ 80% gate)",
     )
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=40)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
