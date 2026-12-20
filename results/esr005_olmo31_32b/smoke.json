@@ -1,0 +1,103 @@
+{
+  "stage": "smoke",
+  "n_smoke_bundles": 20,
+  "n_smoke_cases": 80,
+  "turn1_table": {
+    "1_2": {
+      "p_a": "1",
+      "p_b": "2",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "1_3": {
+      "p_a": "1",
+      "p_b": "3",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "1_4": {
+      "p_a": "1",
+      "p_b": "4",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "2_1": {
+      "p_a": "2",
+      "p_b": "1",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "2_3": {
+      "p_a": "2",
+      "p_b": "3",
+      "top1_id": 17,
+      "emitted_text": "2",
+      "valid": true
+    },
+    "2_4": {
+      "p_a": "2",
+      "p_b": "4",
+      "top1_id": 17,
+      "emitted_text": "2",
+      "valid": true
+    },
+    "3_1": {
+      "p_a": "3",
+      "p_b": "1",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "3_2": {
+      "p_a": "3",
+      "p_b": "2",
+      "top1_id": 18,
+      "emitted_text": "3",
+      "valid": true
+    },
+    "3_4": {
+      "p_a": "3",
+      "p_b": "4",
+      "top1_id": 18,
+      "emitted_text": "3",
+      "valid": true
+    },
+    "4_1": {
+      "p_a": "4",
+      "p_b": "1",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "4_2": {
+      "p_a": "4",
+      "p_b": "2",
+      "top1_id": 19,
+      "emitted_text": "4",
+      "valid": true
+    },
+    "4_3": {
+      "p_a": "4",
+      "p_b": "3",
+      "top1_id": 19,
+      "emitted_text": "4",
+      "valid": true
+    }
+  },
+  "hook_checks": {
+    "measured_repeat_max_diff": 0.0,
+    "tolerance_used": 1e-05,
+    "noop_max_diff": 0.0,
+    "layer_last_you_isolation_max_diff": 0.0,
+    "layer_last_final_token_positive_max_diff": 0.0,
+    "passed": true
+  },
+  "smoke_clean_receiver_accuracy": 0.525,
+  "smoke_mean_candidate_prob_mass": 0.9981546819210052,
+  "smoke_elapsed_seconds": 101.19744833100003,
+  "passed": true
+}
