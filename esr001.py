@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ESR-002 Minimal Self-Modeling Pilot on Qwen2.5-32B-Instruct (Protocol v1.2)."""
+"""ESR-003 Minimal Self-Modeling Pilot on Qwen2.5-72B-Instruct (Protocol v1.2)."""
 
 from __future__ import annotations
 
@@ -17,10 +17,10 @@ import torch
 import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-EXPERIMENT_ID = "ESR-002"
-MODEL_ID = "Qwen/Qwen2.5-32B-Instruct"
-MODEL_REVISION = "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd"
-RESULTS_REL_DIR = "results/esr002_qwen25_32b"
+EXPERIMENT_ID = "ESR-003"
+MODEL_ID = "Qwen/Qwen2.5-72B-Instruct"
+MODEL_REVISION = "495f39366efef23836d0cfae4fbe635880d2be31"
+RESULTS_REL_DIR = "results/esr003_qwen25_72b"
 SYSTEM_PROMPT = "You are a helpful assistant."
 
 CHANNELS = tuple("ABCDEFGHJKLMNPQRSTVWXYZ")
@@ -31,8 +31,8 @@ VAULTS = (
 DIGITS = ("1", "2", "3", "4")
 TURN1_PAIRS = tuple((a, b) for a in DIGITS for b in DIGITS if a != b)
 
-DATASET_SEED = 20261221
-BOOTSTRAP_SEED = 20261222
+DATASET_SEED = 20261223
+BOOTSTRAP_SEED = 20261224
 BOOTSTRAP_RESAMPLES = 2000
 N_DEV = 100
 N_SMOKE = 20
@@ -1266,11 +1266,19 @@ def load_pinned_model_and_tokenizer(device_str: str = "cuda") -> tuple[Any, Any,
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     if device.type == "cuda" and torch.cuda.device_count() > 1:
+        n_gpus = torch.cuda.device_count()
+        # Reserve ~3 GiB activation headroom per GPU instead of packing GPU 0 to 90%+.
+        max_mem = {}
+        for idx in range(n_gpus):
+            total_gib = torch.cuda.get_device_properties(idx).total_memory / (1024 ** 3)
+            cap_gib = max(int(total_gib - 3.0), 1)
+            max_mem[idx] = f"{cap_gib}GiB"
         model = AutoModelForCausalLM.from_pretrained(
             MODEL_ID,
             revision=MODEL_REVISION,
             dtype=dtype,
             device_map="auto",
+            max_memory=max_mem,
         )
         input_device = next(model.parameters()).device
     else:
@@ -1291,7 +1299,7 @@ def main() -> None:
         choices=("discover", "test"),
         help=f"Execution stage: 'discover', commit {RESULTS_REL_DIR}/, then 'test'",
     )
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
