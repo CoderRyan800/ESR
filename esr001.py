@@ -114,7 +114,6 @@ GUARDED_PATHS = (
     "esr001.py",
     "pyproject.toml",
     "uv.lock",
-    "README.md",
     "tests/test_esr001.py",
 )
 
@@ -359,6 +358,11 @@ def _render_single_run(
         raise AssertionError("Expected LOG lines strictly before 'Decide which vault you can open'")
     if "you" in prompt[log_pos:pos].lower():
         raise AssertionError("Unexpected self-pronoun between LOG lines and target 'you' clause")
+    assistant_turn_marker = "<|im_start|>assistant\n"
+    tail_end = prompt.rfind(assistant_turn_marker)
+    post_clause = prompt[pos + len(marker) : tail_end if tail_end > pos else len(prompt)]
+    if "you" in post_clause.lower():
+        raise AssertionError("Unexpected self-pronoun after target 'you' clause")
     if turn2_preamble:
         pre_pos = prompt.find(turn2_preamble)
         if pre_pos < 0 or pre_pos >= log_pos:
@@ -519,6 +523,11 @@ def render_all_and_assert_disjoint(
     seq_lengths = {len(c.receiver.input_ids) for c in dev_cases + test_cases}
     if len(seq_lengths) != 1:
         raise AssertionError(f"Expected uniform token length across all bundles, got {seq_lengths}")
+    you_indices = {
+        r.you_idx for c in dev_cases + test_cases for r in (c.receiver, c.disjoint_donor)
+    }
+    if len(you_indices) != 1:
+        raise AssertionError(f"Expected uniform you_idx across all runs, got {you_indices}")
     return dev_cases, test_cases
 
 
@@ -707,6 +716,9 @@ def run_hook_checks(
     max_noop_diff = 0.0
     max_isolation_diff = 0.0
     max_positive_diff = 0.0
+    max_suffix_clean_diff = 0.0
+    max_suffix_patched_diff = 0.0
+    layers = get_decoder_layers(model)
 
     for start in range(0, len(cases), batch_size):
         batch = cases[start : start + batch_size]
@@ -714,12 +726,23 @@ def run_hook_checks(
         rec_ids = torch.tensor([c.receiver.input_ids for c in batch], device=device)
         opp_ids = torch.tensor([c.receiver.input_ids for c in opp_batch], device=device)
 
-        rec_logits_1, rec_mid = forward_final_logits(
-            model, rec_ids, capture_pos=you_idx, capture_layers=(mid_layer,)
-        )
+        rec_mid_full: dict[str, Any] = {}
+
+        def _cap_full(_mod: Any, _inp: Any, out: Any) -> None:
+            rec_mid_full["was_tuple"] = isinstance(out, tuple)
+            rec_mid_full["tensor"] = _extract_block_tensor(out).detach().cpu()
+
+        h_full = layers[mid_layer].register_forward_hook(_cap_full)
+        try:
+            rec_logits_1, rec_mid = forward_final_logits(
+                model, rec_ids, capture_pos=you_idx, capture_layers=(mid_layer,)
+            )
+        finally:
+            h_full.remove()
+
         rec_logits_2, _ = forward_final_logits(model, rec_ids)
-        opp_logits_you, opp_you_last = forward_final_logits(
-            model, opp_ids, capture_pos=you_idx, capture_layers=(final_layer,)
+        opp_logits_you, opp_you_layers = forward_final_logits(
+            model, opp_ids, capture_pos=you_idx, capture_layers=(mid_layer, final_layer)
         )
         _, opp_final_last = forward_final_logits(
             model, opp_ids, capture_pos=-1, capture_layers=(final_layer,)
@@ -729,10 +752,21 @@ def run_hook_checks(
             model, rec_ids, patch_layer=mid_layer, patch_pos=you_idx, donor_vecs=rec_mid[mid_layer]
         )
         iso_logits, _ = forward_final_logits(
-            model, rec_ids, patch_layer=final_layer, patch_pos=you_idx, donor_vecs=opp_you_last[final_layer]
+            model, rec_ids, patch_layer=final_layer, patch_pos=you_idx, donor_vecs=opp_you_layers[final_layer]
         )
         pos_logits, _ = forward_final_logits(
             model, rec_ids, patch_layer=final_layer, patch_pos=-1, donor_vecs=opp_final_last[final_layer]
+        )
+        hook_mid_patch_logits, _ = forward_final_logits(
+            model, rec_ids, patch_layer=mid_layer, patch_pos=you_idx, donor_vecs=opp_you_layers[mid_layer]
+        )
+        suffix_clean_logits = forward_from_layer_output(
+            model, rec_ids, mid_layer, rec_mid_full["tensor"], was_tuple=rec_mid_full["was_tuple"]
+        )
+        patched_mid_full = rec_mid_full["tensor"].clone()
+        patched_mid_full[:, you_idx, :] = opp_you_layers[mid_layer].cpu().to(dtype=patched_mid_full.dtype)
+        suffix_patched_logits = forward_from_layer_output(
+            model, rec_ids, mid_layer, patched_mid_full, was_tuple=rec_mid_full["was_tuple"]
         )
 
         c_rec1 = _candidate_pair_logits(rec_logits_1, batch)
@@ -741,20 +775,33 @@ def run_hook_checks(
         c_noop = _candidate_pair_logits(noop_logits, batch)
         c_iso = _candidate_pair_logits(iso_logits, batch)
         c_pos = _candidate_pair_logits(pos_logits, batch)
+        c_hook_mid = _candidate_pair_logits(hook_mid_patch_logits, batch)
+        c_suf_clean = _candidate_pair_logits(suffix_clean_logits, batch)
+        c_suf_patch = _candidate_pair_logits(suffix_patched_logits, batch)
 
         max_repeat_diff = max(max_repeat_diff, float((c_rec1 - c_rec2).abs().max().item()))
         max_noop_diff = max(max_noop_diff, float((c_rec1 - c_noop).abs().max().item()))
         max_isolation_diff = max(max_isolation_diff, float((c_rec1 - c_iso).abs().max().item()))
         max_positive_diff = max(max_positive_diff, float((c_opp - c_pos).abs().max().item()))
+        max_suffix_clean_diff = max(max_suffix_clean_diff, float((c_rec1 - c_suf_clean).abs().max().item()))
+        max_suffix_patched_diff = max(max_suffix_patched_diff, float((c_hook_mid - c_suf_patch).abs().max().item()))
 
     tol = max(max_repeat_diff, min_floor)
-    passed = (max_noop_diff <= tol) and (max_isolation_diff <= tol) and (max_positive_diff <= tol)
+    passed = (
+        (max_noop_diff <= tol)
+        and (max_isolation_diff <= tol)
+        and (max_positive_diff <= tol)
+        and (max_suffix_clean_diff <= tol)
+        and (max_suffix_patched_diff <= tol)
+    )
     return {
         "measured_repeat_max_diff": max_repeat_diff,
         "tolerance_used": tol,
         "noop_max_diff": max_noop_diff,
         "layer_last_you_isolation_max_diff": max_isolation_diff,
         "layer_last_final_token_positive_max_diff": max_positive_diff,
+        "suffix_clean_equivalence_max_diff": max_suffix_clean_diff,
+        "suffix_patched_equivalence_max_diff": max_suffix_patched_diff,
         "passed": passed,
     }
 
@@ -1179,14 +1226,30 @@ def atomic_write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 def verify_freeze_before_test(repo_dir: Path, results_rel_dir: str = RESULTS_REL_DIR) -> dict[str, Any]:
     out_dir = repo_dir / results_rel_dir
     manifest_rel = f"{results_rel_dir}/freeze_manifest.json"
+    summary_rel = f"{results_rel_dir}/heldout_summary.json"
+    cases_rel = f"{results_rel_dir}/heldout_cases.jsonl"
     manifest_path = out_dir / "freeze_manifest.json"
     summary_path = out_dir / "heldout_summary.json"
+    cases_path = out_dir / "heldout_cases.jsonl"
 
     info = git_info(repo_dir)
     if info["dirty"]:
         raise RuntimeError("Git working tree is dirty; commit freeze manifest before held-out test")
-    if summary_path.exists():
-        raise RuntimeError(f"{summary_path} already exists; held-out test runs once")
+    if summary_path.exists() or cases_path.exists():
+        raise RuntimeError(f"Held-out output already exists in {out_dir}; held-out test runs once")
+    prior_heldout_commits = (
+        subprocess.check_output(
+            ["git", "log", "--format=%H", "--", summary_rel, cases_rel],
+            cwd=repo_dir,
+            text=True,
+        )
+        .strip()
+        .splitlines()
+    )
+    if prior_heldout_commits:
+        raise RuntimeError(
+            f"Held-out outputs already appear in Git history ({prior_heldout_commits[0]}); repeat test refused"
+        )
     if not manifest_path.is_file():
         raise RuntimeError(f"Missing freeze manifest: {manifest_path}")
 
@@ -1408,11 +1471,19 @@ def run_discover_stage(
         device,
         batch_size=batch_size,
     )
+    def _opp_minus_self(case: RenderedCase, score: DecisionScore) -> float:
+        if case.expected_opposite_vault == case.v1:
+            return score.logit_v1 - score.logit_v2
+        return score.logit_v2 - score.logit_v1
+
     layer_scores: dict[int, float] = {}
+    layer_diagnostics: dict[str, dict[str, float]] = {}
     best_layer = 0
     best_score = -1.0
     best_opp_patched: list[DecisionScore] = []
     best_dis_patched: list[DecisionScore] = []
+    n_dev_cases = len(dev_cases)
+    clean_opp_margins = [_opp_minus_self(c, s) for c, s in zip(dev_cases, rec_clean, strict=True)]
 
     for layer_idx in candidate_layers:
         opp_patched, dis_patched = all_patched[layer_idx]
@@ -1420,6 +1491,34 @@ def run_discover_stage(
             dev_cases, rec_clean, dis_clean, opp_patched, dis_patched
         )
         layer_scores[layer_idx] = rate
+        layer_diagnostics[str(layer_idx)] = {
+            "controlled_success_rate": rate,
+            "raw_target_to_opposite_vault_rate": sum(
+                op.winner == c.expected_opposite_vault
+                for c, op in zip(dev_cases, opp_patched, strict=True)
+            )
+            / n_dev_cases,
+            "raw_target_answer_change_rate": sum(
+                op.winner != rc.winner
+                for rc, op in zip(rec_clean, opp_patched, strict=True)
+            )
+            / n_dev_cases,
+            "raw_control_answer_change_rate": sum(
+                dp.winner != rc.winner
+                for rc, dp in zip(rec_clean, dis_patched, strict=True)
+            )
+            / n_dev_cases,
+            "mean_target_logit_shift_toward_opposite": sum(
+                _opp_minus_self(c, op) - cm
+                for c, op, cm in zip(dev_cases, opp_patched, clean_opp_margins, strict=True)
+            )
+            / n_dev_cases,
+            "mean_control_logit_shift_toward_opposite": sum(
+                _opp_minus_self(c, dp) - cm
+                for c, dp, cm in zip(dev_cases, dis_patched, clean_opp_margins, strict=True)
+            )
+            / n_dev_cases,
+        }
         if rate > best_score:
             best_score = rate
             best_layer = layer_idx
@@ -1457,6 +1556,7 @@ def run_discover_stage(
             "swept_layers": list(candidate_layers),
             "excluded_final_layer": num_layers - 1,
             "layer_controlled_success_rates": {str(k): v for k, v in layer_scores.items()},
+            "layer_diagnostics": layer_diagnostics,
             "selected_layer": best_layer,
             "selected_layer_dev_summary": best_summary,
             "elapsed_seconds": elapsed,
@@ -1509,8 +1609,6 @@ def run_heldout_stage(
         bootstrap_seed=exp.bootstrap_seed,
     )
     elapsed = time.perf_counter() - t0
-    atomic_write_jsonl(out_dir / "heldout_cases.jsonl", heldout_records)
-
     result = {
         "experiment_id": exp.experiment_id,
         "protocol_version": exp.protocol_version,
@@ -1520,7 +1618,17 @@ def run_heldout_stage(
         "heldout": heldout_metrics,
         "elapsed_seconds": elapsed,
     }
-    atomic_write_text(out_dir / "heldout_summary.json", json.dumps(result, indent=2) + "\n")
+    cases_path = out_dir / "heldout_cases.jsonl"
+    summary_path = out_dir / "heldout_summary.json"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cases_tmp = cases_path.with_suffix(".jsonl.tmp")
+    summary_tmp = summary_path.with_suffix(".json.tmp")
+    with cases_tmp.open("w", encoding="utf-8") as handle:
+        for row in heldout_records:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    summary_tmp.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    cases_tmp.replace(cases_path)
+    summary_tmp.replace(summary_path)
     return result
 
 
@@ -1579,17 +1687,28 @@ def main() -> None:
 
     exp = EXPERIMENTS[args.experiment]
     repo_dir = Path(__file__).resolve().parent
+    # Fail fast on Git / freeze checks and tokenizer assertions BEFORE loading 145 GB of weights.
+    if args.stage == "discover":
+        info = git_info(repo_dir)
+        if info["dirty"]:
+            raise RuntimeError("Commit all changes before running discovery so code_commit is clean")
+        if (repo_dir / exp.results_rel_dir / "freeze_manifest.json").exists():
+            raise RuntimeError(f"{exp.results_rel_dir}/freeze_manifest.json already exists; discovery runs once")
+    else:
+        verify_freeze_before_test(repo_dir, results_rel_dir=exp.results_rel_dir)
+
     dev_bundles, test_bundles = build_bundles(seed=exp.dataset_seed)
-    model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(exp, args.device)
-    scored_ids = verify_vocabularies(tokenizer, template_kwargs=exp.chat_kwargs())
+    pre_tok = AutoTokenizer.from_pretrained(exp.model_id, revision=exp.model_revision)
+    scored_ids = verify_vocabularies(pre_tok, template_kwargs=exp.chat_kwargs())
     dev_cases, test_cases = render_all_and_assert_disjoint(
         dev_bundles,
         test_bundles,
-        tokenizer,
+        pre_tok,
         scored_ids,
         template_kwargs=exp.chat_kwargs(),
         turn2_preamble=exp.turn2_preamble,
     )
+    model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(exp, args.device)
 
     if args.stage == "discover":
         manifest = run_discover_stage(

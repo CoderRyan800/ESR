@@ -52,11 +52,23 @@ def test_esr006_v12_backward_compatibility_and_esr007_v13_alignment(qwen_tokeniz
 
     v13_lens = {len(c.receiver.input_ids) for c in dev_cases_v13 + test_cases_v13}
     v13_yous = {c.receiver.you_idx for c in dev_cases_v13 + test_cases_v13}
-    assert len(v13_lens) == 1 and next(iter(v13_lens)) > 100
-    assert len(v13_yous) == 1 and next(iter(v13_yous)) > 61
+    assert v13_lens == {133}
+    assert v13_yous == {94}
     sample_prompt = dev_cases_v13[0].receiver.prompt
     assert esr001.EXPLICIT_WORLD_RULES_PREAMBLE in sample_prompt
     assert sample_prompt.index(esr001.EXPLICIT_WORLD_RULES_PREAMBLE) < sample_prompt.index("LOG channel ")
+
+    # Removing the single Turn-2 preamble from a v1.3 prompt reproduces the exact v1.2 prompt on the same bundle.
+    b0 = esr001.build_bundles(seed=esr001.EXPERIMENTS["esr007"].dataset_seed, n_dev=4, n_test=4)[0][0]
+    c_v12 = esr001.render_bundle_cases(b0, qwen_tokenizer, scored_ids, turn2_preamble="")[0]
+    c_v13 = esr001.render_bundle_cases(
+        b0, qwen_tokenizer, scored_ids, turn2_preamble=esr001.EXPLICIT_WORLD_RULES_PREAMBLE
+    )[0]
+    assert c_v13.receiver.prompt.replace(esr001.EXPLICIT_WORLD_RULES_PREAMBLE, "", 1) == c_v12.receiver.prompt
+    assert (
+        c_v13.disjoint_donor.prompt.replace(esr001.EXPLICIT_WORLD_RULES_PREAMBLE, "", 1)
+        == c_v12.disjoint_donor.prompt
+    )
 
 
 def test_olmo31_500_bundle_tokenization():
@@ -231,6 +243,8 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
     assert hook_report["noop_max_diff"] == 0.0
     assert hook_report["layer_last_you_isolation_max_diff"] == 0.0
     assert hook_report["layer_last_final_token_positive_max_diff"] == 0.0
+    assert hook_report["suffix_clean_equivalence_max_diff"] == 0.0
+    assert hook_report["suffix_patched_equivalence_max_diff"] == 0.0
 
     rec_ids = torch.tensor([c.receiver.input_ids for c in small_dev_cases[:2]])
     opp_ids = torch.tensor([c.receiver.input_ids for c in small_dev_cases[2:4]])
@@ -300,20 +314,48 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
     _init_sha256_repo(live_repo)
     valid_t1 = {f"{a}_{d}": {"p_a": a, "p_b": d, "top1_id": 16, "emitted_text": a, "valid": True} for a, d in esr001.TURN1_PAIRS}
     monkeypatch.setattr(esr001, "evaluate_turn1_table", lambda *_args, **_kw: valid_t1)
-    monkeypatch.setattr(esr001, "CLEAN_ACC_GATE", 0.0)
+    dry_spec = esr001.ExperimentSpec(
+        experiment_id="ESR-007",
+        model_id=esr001.MODEL_ID,
+        model_revision=esr001.MODEL_REVISION,
+        results_rel_dir=esr001.RESULTS_REL_DIR,
+        dataset_seed=esr001.DATASET_SEED,
+        bootstrap_seed=esr001.BOOTSTRAP_SEED,
+        clean_acc_gate=0.0,
+        protocol_version="1.3",
+        turn2_preamble=esr001.EXPLICIT_WORLD_RULES_PREAMBLE,
+    )
 
     manifest = esr001.run_discover_stage(
-        tiny_model, qwen_tokenizer, live_repo, small_dev_bundles, small_dev_cases, device, torch.float32, batch_size=8
+        tiny_model,
+        qwen_tokenizer,
+        live_repo,
+        small_dev_bundles,
+        small_dev_cases,
+        device,
+        torch.float32,
+        batch_size=8,
+        results_rel_dir=dry_spec.results_rel_dir,
+        spec=dry_spec,
     )
     assert manifest["discovery"]["swept_layers"] == [0, 1, 2]
+    assert set(manifest["discovery"]["layer_diagnostics"].keys()) == {"0", "1", "2"}
     assert manifest["discovery"]["excluded_final_layer"] == 3
-    rel_out = esr001.RESULTS_REL_DIR
+    rel_out = dry_spec.results_rel_dir
     assert (live_repo / rel_out / "freeze_manifest.json").is_file()
 
     # Refusal A: uncommitted freeze_manifest.json (dirty tree).
     with pytest.raises(RuntimeError, match="dirty"):
         esr001.run_heldout_stage(
-            tiny_model, live_repo, small_test_bundles, small_test_cases, device, torch.float32, batch_size=8
+            tiny_model,
+            live_repo,
+            small_test_bundles,
+            small_test_cases,
+            device,
+            torch.float32,
+            batch_size=8,
+            results_rel_dir=rel_out,
+            spec=dry_spec,
         )
 
     subprocess.run(["git", "add", "results"], cwd=live_repo, check=True, capture_output=True)
@@ -323,17 +365,26 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         check=True,
         capture_output=True,
     )
+    freeze_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=live_repo, text=True).strip()
 
     # Happy-path held-out run succeeds once.
     heldout_res = esr001.run_heldout_stage(
-        tiny_model, live_repo, small_test_bundles, small_test_cases, device, torch.float32, batch_size=8
+        tiny_model,
+        live_repo,
+        small_test_bundles,
+        small_test_cases,
+        device,
+        torch.float32,
+        batch_size=8,
+        results_rel_dir=rel_out,
+        spec=dry_spec,
     )
     assert heldout_res["heldout"]["n_bundles"] == 4
     assert heldout_res["test_git"]["dirty"] is False
     assert (live_repo / rel_out / "heldout_summary.json").is_file()
     assert (live_repo / rel_out / "heldout_cases.jsonl").is_file()
 
-    # Refusal B: second held-out invocation rejected even after committing results.
+    # Refusal B1: second held-out invocation rejected when files exist on disk.
     subprocess.run(["git", "add", "results"], cwd=live_repo, check=True, capture_output=True)
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "results"],
@@ -343,17 +394,38 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
     )
     with pytest.raises(RuntimeError, match="already exists"):
         esr001.run_heldout_stage(
-            tiny_model, live_repo, small_test_bundles, small_test_cases, device, torch.float32, batch_size=8
+            tiny_model,
+            live_repo,
+            small_test_bundles,
+            small_test_cases,
+            device,
+            torch.float32,
+            batch_size=8,
+            results_rel_dir=rel_out,
+            spec=dry_spec,
         )
 
-    # Refusal C: deleting a guarded file after discovery is caught and rejected.
+    # Refusal B2: committing deletion of held-out outputs still refuses a repeat test via Git history check.
     subprocess.run(
         ["git", "rm", f"{rel_out}/heldout_summary.json", f"{rel_out}/heldout_cases.jsonl"],
         cwd=live_repo,
         check=True,
         capture_output=True,
     )
-    subprocess.run(["git", "rm", "README.md"], cwd=live_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "delete heldout"],
+        cwd=live_repo,
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(RuntimeError, match="appear in Git history"):
+        esr001.verify_freeze_before_test(live_repo, results_rel_dir=rel_out)
+
+    # Reset back to freeze_commit to test Refusals C and D without prior heldout history interfering.
+    subprocess.run(["git", "reset", "--hard", freeze_commit], cwd=live_repo, check=True, capture_output=True)
+
+    # Refusal C: deleting a guarded file (SPEC.md) after discovery is caught and rejected.
+    subprocess.run(["git", "rm", "SPEC.md"], cwd=live_repo, check=True, capture_output=True)
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "delete guarded"],
         cwd=live_repo,
@@ -361,10 +433,10 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         capture_output=True,
     )
     with pytest.raises(RuntimeError, match="Guarded code or SPEC changed"):
-        esr001.verify_freeze_before_test(live_repo)
+        esr001.verify_freeze_before_test(live_repo, results_rel_dir=rel_out)
 
-    # Restore README.md, then test Refusal D: rewriting freeze_manifest.json in a later commit is rejected.
-    (live_repo / "README.md").write_text("# README.md\n", encoding="utf-8")
+    # Reset to freeze_commit, then test Refusal D: rewriting freeze_manifest.json in a later commit is rejected.
+    subprocess.run(["git", "reset", "--hard", freeze_commit], cwd=live_repo, check=True, capture_output=True)
     tampered = json.loads((live_repo / rel_out / "freeze_manifest.json").read_text(encoding="utf-8"))
     tampered["discovery"]["selected_layer"] = 2
     (live_repo / rel_out / "freeze_manifest.json").write_text(json.dumps(tampered) + "\n", encoding="utf-8")
@@ -376,4 +448,4 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         capture_output=True,
     )
     with pytest.raises(RuntimeError, match="modified across multiple commits"):
-        esr001.verify_freeze_before_test(live_repo)
+        esr001.verify_freeze_before_test(live_repo, results_rel_dir=rel_out)
