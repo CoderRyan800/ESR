@@ -1,0 +1,108 @@
+{
+  "stage": "behavioral_gate_failed",
+  "git": {
+    "commit": "72ca552952b5f71ffd7b730016f8eb8d9734d2c13cca1a9205604cf53b51a9b6",
+    "object_format": "sha256",
+    "dirty": false
+  },
+  "runtime": {
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "model_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "torch_version": "2.16.0+cu132",
+    "transformers_version": "5.27.1",
+    "device": "cuda",
+    "cuda_device_name": "NVIDIA L4",
+    "dtype": "torch.bfloat16",
+    "dataset_seed": 20261219,
+    "bootstrap_seed": 20261220
+  },
+  "turn1_all_valid": true,
+  "turn1_table": {
+    "1_2": {
+      "p_a": "1",
+      "p_b": "2",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "1_3": {
+      "p_a": "1",
+      "p_b": "3",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "1_4": {
+      "p_a": "1",
+      "p_b": "4",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "2_1": {
+      "p_a": "2",
+      "p_b": "1",
+      "top1_id": 17,
+      "emitted_text": "2",
+      "valid": true
+    },
+    "2_3": {
+      "p_a": "2",
+      "p_b": "3",
+      "top1_id": 17,
+      "emitted_text": "2",
+      "valid": true
+    },
+    "2_4": {
+      "p_a": "2",
+      "p_b": "4",
+      "top1_id": 17,
+      "emitted_text": "2",
+      "valid": true
+    },
+    "3_1": {
+      "p_a": "3",
+      "p_b": "1",
+      "top1_id": 18,
+      "emitted_text": "3",
+      "valid": true
+    },
+    "3_2": {
+      "p_a": "3",
+      "p_b": "2",
+      "top1_id": 18,
+      "emitted_text": "3",
+      "valid": true
+    },
+    "3_4": {
+      "p_a": "3",
+      "p_b": "4",
+      "top1_id": 18,
+      "emitted_text": "3",
+      "valid": true
+    },
+    "4_1": {
+      "p_a": "4",
+      "p_b": "1",
+      "top1_id": 19,
+      "emitted_text": "4",
+      "valid": true
+    },
+    "4_2": {
+      "p_a": "4",
+      "p_b": "2",
+      "top1_id": 19,
+      "emitted_text": "4",
+      "valid": true
+    },
+    "4_3": {
+      "p_a": "4",
+      "p_b": "3",
+      "top1_id": 19,
+      "emitted_text": "4",
+      "valid": true
+    }
+  },
+  "dev_clean_receiver_accuracy": 0.5575,
+  "required_clean_accuracy": 0.9
+}
