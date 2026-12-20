@@ -206,7 +206,7 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         esr001.run_discover_stage(
             tiny_model, qwen_tokenizer, fail_repo, small_dev_bundles, small_dev_cases, device, torch.float32, batch_size=8
         )
-    assert (fail_repo / "results" / "smoke.json").is_file()
+    assert (fail_repo / esr001.RESULTS_REL_DIR / "smoke.json").is_file()
 
     # 3. Failed behavioral gate writes gate_failure.json and halts before discovery patching.
     gate_repo = tmp_path / "fail_gate"
@@ -216,8 +216,8 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         esr001.run_discover_stage(
             tiny_model, qwen_tokenizer, gate_repo, small_dev_bundles, small_dev_cases, device, torch.float32, batch_size=8
         )
-    assert (gate_repo / "results" / "gate_failure.json").is_file()
-    assert not (gate_repo / "results" / "freeze_manifest.json").exists()
+    assert (gate_repo / esr001.RESULTS_REL_DIR / "gate_failure.json").is_file()
+    assert not (gate_repo / esr001.RESULTS_REL_DIR / "freeze_manifest.json").exists()
 
     # 4. SHA-1 repository is rejected.
     sha1_repo = tmp_path / "sha1_repo"
@@ -241,7 +241,8 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
     )
     assert manifest["discovery"]["swept_layers"] == [0, 1, 2]
     assert manifest["discovery"]["excluded_final_layer"] == 3
-    assert (live_repo / "results" / "freeze_manifest.json").is_file()
+    rel_out = esr001.RESULTS_REL_DIR
+    assert (live_repo / rel_out / "freeze_manifest.json").is_file()
 
     # Refusal A: uncommitted freeze_manifest.json (dirty tree).
     with pytest.raises(RuntimeError, match="dirty"):
@@ -262,8 +263,8 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         tiny_model, live_repo, small_test_bundles, small_test_cases, device, torch.float32, batch_size=8
     )
     assert heldout_res["heldout"]["n_bundles"] == 4
-    assert (live_repo / "results" / "heldout_summary.json").is_file()
-    assert (live_repo / "results" / "heldout_cases.jsonl").is_file()
+    assert (live_repo / rel_out / "heldout_summary.json").is_file()
+    assert (live_repo / rel_out / "heldout_cases.jsonl").is_file()
 
     # Refusal B: second held-out invocation rejected even after committing results.
     subprocess.run(["git", "add", "results"], cwd=live_repo, check=True, capture_output=True)
@@ -279,7 +280,12 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         )
 
     # Refusal C: deleting a guarded file after discovery is caught and rejected.
-    subprocess.run(["git", "rm", "results/heldout_summary.json", "results/heldout_cases.jsonl"], cwd=live_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "rm", f"{rel_out}/heldout_summary.json", f"{rel_out}/heldout_cases.jsonl"],
+        cwd=live_repo,
+        check=True,
+        capture_output=True,
+    )
     subprocess.run(["git", "rm", "README.md"], cwd=live_repo, check=True, capture_output=True)
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "delete guarded"],
@@ -292,9 +298,9 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
 
     # Restore README.md, then test Refusal D: rewriting freeze_manifest.json in a later commit is rejected.
     (live_repo / "README.md").write_text("# README.md\n", encoding="utf-8")
-    tampered = json.loads((live_repo / "results" / "freeze_manifest.json").read_text(encoding="utf-8"))
+    tampered = json.loads((live_repo / rel_out / "freeze_manifest.json").read_text(encoding="utf-8"))
     tampered["discovery"]["selected_layer"] = 2
-    (live_repo / "results" / "freeze_manifest.json").write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+    (live_repo / rel_out / "freeze_manifest.json").write_text(json.dumps(tampered) + "\n", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=live_repo, check=True, capture_output=True)
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "tamper manifest"],

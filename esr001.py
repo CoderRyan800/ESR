@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ESR-001 Minimal Self-Modeling Pilot (Protocol v1.2)."""
+"""ESR-002 Minimal Self-Modeling Pilot on Qwen2.5-32B-Instruct (Protocol v1.2)."""
 
 from __future__ import annotations
 
@@ -17,8 +17,10 @@ import torch
 import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
-MODEL_REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"
+EXPERIMENT_ID = "ESR-002"
+MODEL_ID = "Qwen/Qwen2.5-32B-Instruct"
+MODEL_REVISION = "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd"
+RESULTS_REL_DIR = "results/esr002_qwen25_32b"
 SYSTEM_PROMPT = "You are a helpful assistant."
 
 CHANNELS = tuple("ABCDEFGHJKLMNPQRSTVWXYZ")
@@ -29,8 +31,8 @@ VAULTS = (
 DIGITS = ("1", "2", "3", "4")
 TURN1_PAIRS = tuple((a, b) for a in DIGITS for b in DIGITS if a != b)
 
-DATASET_SEED = 20261219
-BOOTSTRAP_SEED = 20261220
+DATASET_SEED = 20261221
+BOOTSTRAP_SEED = 20261222
 BOOTSTRAP_RESAMPLES = 2000
 N_DEV = 100
 N_SMOKE = 20
@@ -931,8 +933,9 @@ def atomic_write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     tmp.replace(path)
 
 
-def verify_freeze_before_test(repo_dir: Path) -> dict[str, Any]:
-    out_dir = repo_dir / "results"
+def verify_freeze_before_test(repo_dir: Path, results_rel_dir: str = RESULTS_REL_DIR) -> dict[str, Any]:
+    out_dir = repo_dir / results_rel_dir
+    manifest_rel = f"{results_rel_dir}/freeze_manifest.json"
     manifest_path = out_dir / "freeze_manifest.json"
     summary_path = out_dir / "heldout_summary.json"
 
@@ -946,13 +949,13 @@ def verify_freeze_before_test(repo_dir: Path) -> dict[str, Any]:
 
     try:
         committed_manifest_text = subprocess.check_output(
-            ["git", "show", "HEAD:results/freeze_manifest.json"],
+            ["git", "show", f"HEAD:{manifest_rel}"],
             cwd=repo_dir,
             text=True,
             stderr=subprocess.DEVNULL,
         )
     except subprocess.CalledProcessError as exc:
-        raise RuntimeError("results/freeze_manifest.json must be committed in HEAD") from exc
+        raise RuntimeError(f"{manifest_rel} must be committed in HEAD") from exc
 
     disk_manifest_text = manifest_path.read_text(encoding="utf-8")
     if committed_manifest_text != disk_manifest_text:
@@ -971,7 +974,7 @@ def verify_freeze_before_test(repo_dir: Path) -> dict[str, Any]:
     # Also forbid any commit after freeze from rewriting freeze_manifest.json relative to the commit that added it.
     log_commits = (
         subprocess.check_output(
-            ["git", "log", "--format=%H", "--", "results/freeze_manifest.json"],
+            ["git", "log", "--format=%H", "--", manifest_rel],
             cwd=repo_dir,
             text=True,
         )
@@ -980,19 +983,22 @@ def verify_freeze_before_test(repo_dir: Path) -> dict[str, Any]:
     )
     if len(log_commits) != 1:
         raise RuntimeError(
-            f"results/freeze_manifest.json was modified across multiple commits ({len(log_commits)})"
+            f"{manifest_rel} was modified across multiple commits ({len(log_commits)})"
         )
     return manifest
 
 
 def runtime_metadata(device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
+    n_cuda = torch.cuda.device_count() if device.type == "cuda" else 0
     return {
+        "experiment_id": EXPERIMENT_ID,
         "model_id": MODEL_ID,
         "model_revision": MODEL_REVISION,
         "torch_version": torch.__version__,
         "transformers_version": transformers.__version__,
         "device": str(device),
-        "cuda_device_name": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
+        "cuda_device_count": n_cuda,
+        "cuda_device_names": [torch.cuda.get_device_name(i) for i in range(n_cuda)],
         "dtype": str(dtype),
         "dataset_seed": DATASET_SEED,
         "bootstrap_seed": BOOTSTRAP_SEED,
@@ -1057,14 +1063,15 @@ def run_discover_stage(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 32,
+    batch_size: int = 64,
+    results_rel_dir: str = RESULTS_REL_DIR,
 ) -> dict[str, Any]:
-    out_dir = repo_dir / "results"
+    out_dir = repo_dir / results_rel_dir
     info = git_info(repo_dir)
     if info["dirty"]:
         raise RuntimeError("Commit all changes before running discovery so code_commit is clean")
     if (out_dir / "freeze_manifest.json").exists():
-        raise RuntimeError("results/freeze_manifest.json already exists; discovery runs once")
+        raise RuntimeError(f"{results_rel_dir}/freeze_manifest.json already exists; discovery runs once")
 
     t0 = time.perf_counter()
     smoke_report = run_smoke_stage(
@@ -1088,14 +1095,45 @@ def run_discover_stage(
         s.winner == c.receiver.expected_vault for s, c in zip(rec_clean, dev_cases, strict=True)
     ) / len(dev_cases)
 
+    bundle_map = {b.bundle_id: b for b in dev_bundles}
+    greedy_hits, greedy_n = 0, 0
+    nongreedy_hits, nongreedy_n = 0, 0
+    cong_hits, cong_n = 0, 0
+    rev_hits, rev_n = 0, 0
+    for s, c in zip(rec_clean, dev_cases, strict=True):
+        ok = int(s.winner == c.receiver.expected_vault)
+        b = bundle_map[c.bundle_id]
+        t1 = turn1_table[f"{b.p_a}_{b.p_b}"]
+        if t1["valid"] and b.d_self == t1["emitted_text"]:
+            greedy_hits += ok
+            greedy_n += 1
+        else:
+            nongreedy_hits += ok
+            nongreedy_n += 1
+        if c.perm_congruent:
+            cong_hits += ok
+            cong_n += 1
+        else:
+            rev_hits += ok
+            rev_n += 1
+
+    clean_breakdown = {
+        "clean_accuracy_matches_greedy": greedy_hits / greedy_n if greedy_n else None,
+        "clean_accuracy_non_greedy": nongreedy_hits / nongreedy_n if nongreedy_n else None,
+        "clean_accuracy_perm_congruent": cong_hits / cong_n if cong_n else None,
+        "clean_accuracy_perm_reversed": rev_hits / rev_n if rev_n else None,
+    }
+
     if (not turn1_all_valid) or (clean_rec_acc < CLEAN_ACC_GATE):
         failure = {
             "stage": "behavioral_gate_failed",
+            "experiment_id": EXPERIMENT_ID,
             "git": info,
             "runtime": runtime_metadata(device, dtype),
             "turn1_all_valid": turn1_all_valid,
             "turn1_table": turn1_table,
             "dev_clean_receiver_accuracy": clean_rec_acc,
+            "dev_clean_breakdown": clean_breakdown,
             "required_clean_accuracy": CLEAN_ACC_GATE,
         }
         atomic_write_text(out_dir / "gate_failure.json", json.dumps(failure, indent=2) + "\n")
@@ -1143,6 +1181,7 @@ def run_discover_stage(
     atomic_write_jsonl(out_dir / "dev_selected_layer_cases.jsonl", best_records)
 
     manifest = {
+        "experiment_id": EXPERIMENT_ID,
         "protocol_version": "1.2",
         "git": info,
         "runtime": runtime_metadata(device, dtype),
@@ -1151,6 +1190,7 @@ def run_discover_stage(
             "passed": True,
             "turn1_all_valid": turn1_all_valid,
             "dev_clean_receiver_accuracy": clean_rec_acc,
+            "dev_clean_breakdown": clean_breakdown,
         },
         "discovery": {
             "swept_layers": list(candidate_layers),
@@ -1173,10 +1213,11 @@ def run_heldout_stage(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 32,
+    batch_size: int = 64,
+    results_rel_dir: str = RESULTS_REL_DIR,
 ) -> dict[str, Any]:
-    out_dir = repo_dir / "results"
-    manifest = verify_freeze_before_test(repo_dir)
+    out_dir = repo_dir / results_rel_dir
+    manifest = verify_freeze_before_test(repo_dir, results_rel_dir=results_rel_dir)
     selected_layer = int(manifest["discovery"]["selected_layer"])
     turn1_table = manifest["turn1_table"]
 
@@ -1206,6 +1247,7 @@ def run_heldout_stage(
     atomic_write_jsonl(out_dir / "heldout_cases.jsonl", heldout_records)
 
     result = {
+        "experiment_id": EXPERIMENT_ID,
         "protocol_version": "1.2",
         "test_git": git_info(repo_dir),
         "selected_layer": selected_layer,
@@ -1223,13 +1265,23 @@ def load_pinned_model_and_tokenizer(device_str: str = "cuda") -> tuple[Any, Any,
         raise RuntimeError("CUDA requested (--device cuda) but torch.cuda.is_available() is False")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID,
-        revision=MODEL_REVISION,
-        dtype=dtype,
-    ).to(device)
+    if device.type == "cuda" and torch.cuda.device_count() > 1:
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_ID,
+            revision=MODEL_REVISION,
+            dtype=dtype,
+            device_map="auto",
+        )
+        input_device = next(model.parameters()).device
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_ID,
+            revision=MODEL_REVISION,
+            dtype=dtype,
+        ).to(device)
+        input_device = device
     model.eval()
-    return model, tokenizer, device, dtype
+    return model, tokenizer, input_device, dtype
 
 
 def main() -> None:
@@ -1237,9 +1289,9 @@ def main() -> None:
     parser.add_argument(
         "stage",
         choices=("discover", "test"),
-        help="Execution stage: 'discover' (smoke + gate + layer sweep), commit results/, then 'test'",
+        help=f"Execution stage: 'discover', commit {RESULTS_REL_DIR}/, then 'test'",
     )
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
@@ -1264,7 +1316,7 @@ def main() -> None:
         )
         print(
             f"Discovery complete. Selected layer L*={manifest['discovery']['selected_layer']}. "
-            "Commit results/ before running 'test'."
+            f"Commit {RESULTS_REL_DIR}/ before running 'test'."
         )
     elif args.stage == "test":
         result = run_heldout_stage(

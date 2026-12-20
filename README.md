@@ -1,6 +1,8 @@
-# ESR-001: Minimal Self-Modeling Pilot
+# ESR-001 & ESR-002: Minimal Self-Modeling Pilot
 
-Implementation of [SPEC.md](SPEC.md) (Protocol v1.2) on `Qwen/Qwen2.5-7B-Instruct` (`a09a35458c702b33eeacc393d103063234e8bc28`).
+Implementation of [SPEC.md](SPEC.md) (Protocol v1.2):
+- **ESR-001 (`results/esr001_qwen25_7b/`):** Completed on `Qwen/Qwen2.5-7B-Instruct` (`a09a35458c702b33eeacc393d103063234e8bc28`); passed all instrument/formatting smoke checks (`0.0` hook diff, `99.996%` two-word probability mass) and stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.75%` clean accuracy).
+- **ESR-002 (`results/esr002_qwen25_32b/`):** Versioned scale follow-on running the identical Protocol v1.2 harness on `Qwen/Qwen2.5-32B-Instruct` (`5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd`, 64 layers `0..63`, `bfloat16` across `4 x NVIDIA L4` 96 GB VRAM).
 
 ## Repository layout
 
@@ -17,7 +19,7 @@ uv run --frozen pytest -v
 
 ---
 
-## Step-by-Step GCP CUDA Execution Guide
+## Step-by-Step GCP CUDA Execution Guide (ESR-002: `g2-standard-48` `4 x NVIDIA L4` 96 GB VRAM)
 
 This workflow uses an **NVIDIA L4 (24 GB VRAM, `bfloat16`)** VM (`g2-standard-4`, ~$0.70/hr; expected runtime < 10 minutes, < $0.20 total) on **Ubuntu 24.04** (which ships `git 2.43+` with full `sha256` repo support) and transfers the repository via `git bundle` so **zero GitHub credentials are placed on the rented VM**.
 
@@ -45,12 +47,12 @@ export GCP_VM="esr001-gpu"
 
 gcloud compute instances create "$GCP_VM" \
   --zone="$GCP_ZONE" \
-  --machine-type=g2-standard-4 \
-  --accelerator=type=nvidia-l4,count=1 \
+  --machine-type=g2-standard-48 \
+  --accelerator=type=nvidia-l4,count=4 \
   --maintenance-policy=TERMINATE \
   --image-family=ubuntu-2404-lts-amd64 \
   --image-project=ubuntu-os-cloud \
-  --boot-disk-size=80GB \
+  --boot-disk-size=150GB \
   --boot-disk-type=pd-ssd
 ```
 

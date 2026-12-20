@@ -1,10 +1,11 @@
 [project]
 name = "esr001"
-version = "1.2.0"
-description = "ESR-001 Minimal Self-Modeling Pilot (Protocol v1.2)"
+version = "2.0.0"
+description = "ESR-002 Minimal Self-Modeling Pilot on Qwen2.5-32B-Instruct"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "accelerate>=1.2.0",
     "huggingface-hub>=1.0.0",
     "safetensors>=0.4.5",
     "torch>=2.4.0",

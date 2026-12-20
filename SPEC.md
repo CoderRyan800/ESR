@@ -1,9 +1,9 @@
 # Minimal Self-Modeling Pilot
 
-**ESR-001 | Protocol v1.2 (Pre-Execution Implementation Baseline) | December 19, 2026**  
+**ESR-002 | Protocol v1.2 on 32B Scale (Versioned Follow-On Experiment) | December 19, 2026**  
 *Research hypothesis: Ryan Mukai*
 
-> **Design baseline:** one model, one task, one intervention site, one gated semantic control, one held-out test. No model forward passes have been executed; token pools below were verified locally against the pinned `Qwen/Qwen2.5-7B-Instruct` tokenizer (`a09a35458c702b33eeacc393d103063234e8bc28`).
+> **Design baseline:** identical Protocol v1.2 task, intervention site, control, and statistical criterion scaled to `Qwen/Qwen2.5-32B-Instruct` (`5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd`, 64 layers `0..63`) after `ESR-001` (`Qwen/Qwen2.5-7B-Instruct`) halted cleanly at the pre-discovery 90% Behavioral Gate with `55.75%` clean accuracy (`commit d933ca9`, archived in `results/esr001_qwen25_7b/`).
 
 ---
 
@@ -21,7 +21,7 @@ The representation may be temporary, may share entity-tracking machinery with no
 
 ## 2. Model, vocabularies, and task
 
-Use `Qwen/Qwen2.5-7B-Instruct` (revision `a09a35458c702b33eeacc393d103063234e8bc28`), a 28-block (`0..27`) causal language model, with frozen weights, `bfloat16`, one CUDA GPU, and its native ChatML template (`apply_chat_template(..., add_generation_prompt=True)`) with explicit system message `"You are a helpful assistant."`. Pin model, tokenizer, and library versions. Task competence is not assumed. [1]
+Use `Qwen/Qwen2.5-32B-Instruct` (revision `5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd`), a 64-block (`0..63`) causal language model, with frozen weights, `bfloat16`, layer-wise pipeline placement (`device_map="auto"`, e.g. `4 x NVIDIA L4` 96 GB VRAM), and its native ChatML template (`apply_chat_template(..., add_generation_prompt=True)`) with explicit system message `"You are a helpful assistant."`. Pin model, tokenizer, and library versions. Task competence is not assumed. [1]
 
 ### Pinned token pools
 
@@ -65,7 +65,7 @@ Once per model run, evaluate the model's greedy next token on the **12 ordered T
 
 ## 3. Causal intervention and controls
 
-At one decoder block's residual-stream output (`layer L in 0..26`), replace the vector at token **you** with the vector at **you** from a donor run. Leave all other token positions at layer `L` unchanged and recompute blocks `L+1 .. 27`, `RMSNorm`, and `lm_head` normally with receiver text unchanged (`use_cache=False`). Layer `27` is excluded from discovery because post-block `RMSNorm` and `lm_head` act strictly position-wise, so patching an earlier token at layer `27` cannot alter final-token logits. [2]
+At one decoder block's residual-stream output (`layer L in 0..62`), replace the vector at token **you** with the vector at **you** from a donor run. Leave all other token positions at layer `L` unchanged and recompute blocks `L+1 .. 63`, `RMSNorm`, and `lm_head` normally with receiver text unchanged (`use_cache=False`). Final block `layer 63` is excluded from discovery because post-block `RMSNorm` and `lm_head` act strictly position-wise, so patching an earlier token at layer `63` cannot alter final-token logits. [2]
 
 **Permission information follows the patch site.** Because the permission table and answer options appear strictly after `you`, causal masking prevents any donor vector at `you` from depending on the vault mapping, permission-line order, or answer-option order:
 
@@ -86,8 +86,8 @@ On **every** generated case, programmatically assert before inference:
 
 Verify three hook checks during the smoke check within measured repeat-run numerical tolerance:
 1. **No-op check:** patching receiver's own vector at `you` preserves answer logits.
-2. **Causal-isolation check:** patching opposite-route donor's vector at `you` at **final block `layer 27`** changes final-token answer logits by zero (within tolerance).
-3. **Positive hook check:** patching opposite-route donor's vector at the **final prompt token** at **`layer 27`** (under matching permissions) reproduces that donor's final-token answer logits.
+2. **Causal-isolation check:** patching opposite-route donor's vector at `you` at **final block `layer 63`** changes final-token answer logits by zero (within tolerance).
+3. **Positive hook check:** patching opposite-route donor's vector at the **final prompt token** at **`layer 63`** (under matching permissions) reproduces that donor's final-token answer logits.
 
 ---
 
@@ -100,9 +100,9 @@ Execute in strict stage order; halt immediately if a gate fails:
    - All 12 Turn-1 prompts greedily emit one of their two offered digits (`{p_a, p_b}`), and
    - Clean receiver self-answer accuracy is **at least 90%** across the 400 balanced development cases.
    If either check fails, stop the assay and report the failure; do not start an automatic model search or run discovery patching.
-3. **Discovery (100 development bundles, layers `0..26`).** Compute the controlled-success rate below at each layer `L in 0..26`. Select `L*` with the highest controlled-success rate; break ties by choosing the smallest `L`. Development scores are exploratory.
-4. **Runtime freeze.** Before running any held-out forward pass, write and commit a freeze manifest recording the 64-character SHA-256 Git commit ID, model/tokenizer/library versions, seeds, 12-row Turn-1 table, dev layer table, and frozen `L*`.
-5. **Held-out test (400 held-out bundles at frozen `L*`, evaluated once).** Refuse execution if the repository is not `sha256`, the Git working tree is dirty, `results/freeze_manifest.json` is uncommitted or modified since freeze, any code/spec file changed since discovery, or `results/heldout_summary.json` already exists. Because outputs write atomically only upon completion, an interrupted hardware run leaves no summary and may be rerun cleanly from the identical frozen commit; no test-guided changes to layer, prompts, code, or thresholds are permitted.
+3. **Discovery (100 development bundles, layers `0..62`).** Compute the controlled-success rate below at each layer `L in 0..62`. Select `L*` with the highest controlled-success rate; break ties by choosing the smallest `L`. Development scores are exploratory.
+4. **Runtime freeze.** Before running any held-out forward pass, write and commit `results/esr002_qwen25_32b/freeze_manifest.json` recording the 64-character SHA-256 Git commit ID, model/tokenizer/library versions, seeds, 12-row Turn-1 table, dev layer table, and frozen `L*`.
+5. **Held-out test (400 held-out bundles at frozen `L*`, evaluated once).** Refuse execution if the repository is not `sha256`, the Git working tree is dirty, `results/esr002_qwen25_32b/freeze_manifest.json` is uncommitted or modified since freeze, any code/spec file changed since discovery, or `results/esr002_qwen25_32b/heldout_summary.json` already exists. Because outputs write atomically only upon completion, an interrupted hardware run leaves no summary and may be rerun cleanly from the identical frozen commit; no test-guided changes to layer, prompts, code, or thresholds are permitted.
 
 ### Primary outcome and success criterion
 
@@ -130,11 +130,11 @@ Alongside the primary outcome and interval, report:
 
 - **If held-out test passes:** report that (a) clean self-referential predictions track the action in `assistant:` rather than Turn 1 `user:` text, and (b) transferring internal routing-dependent state at `you` selectively redirects self-referential predictions under the receiver's permissions. Note explicitly that single-site log-routing transfer at `you` does not distinguish whether `assistant:`-to-channel binding completed at/before `you` or downstream using routing state carried through `you`, nor does it isolate self-exclusive circuitry.
 - **If clean gate passes but held-out causal test fails:** report the null selective-transfer result and uncertainty; do not infer that self-modeling is absent, as routing may resolve lazily at the final token or distribute across positions. [2]
-- **Scope and budget:** Single local Python package with unit tests and pinned lockfile; US$200 compute ceiling (~21,200 short forward passes total, < 10 minutes expected on one modern CUDA GPU). Store per-case JSONL records (prompts, token indices, logits, top-1 token, probabilities, outcomes), freeze manifest, summary JSON, and measured GPU elapsed seconds.
+- **Scope and budget:** Single local Python package with unit tests and pinned lockfile; US$200 compute ceiling (~58,400 short forward passes total across 63 discovery layers + held-out, < 15 minutes expected on `4 x NVIDIA L4`). Store per-case JSONL records (prompts, token indices, logits, top-1 token, probabilities, outcomes), freeze manifest, summary JSON, and measured GPU elapsed seconds under `results/esr002_qwen25_32b/`.
 
 ## Provenance and method sources
 
-Protocol v1.2 incorporates Round 1 and Round 2 independent peer reviews (`astra` and `fable`, December 19, 2026) prior to GPU execution, superseding v1.1 and the archived drafts in `archive/`.
+`ESR-002` is the explicitly versioned scale follow-on to `ESR-001` (`Qwen2.5-7B-Instruct`, halted at the pre-discovery Behavioral Gate at `55.75%` clean accuracy, preserved in `results/esr001_qwen25_7b/`), retaining the peer-reviewed Protocol v1.2 harness unchanged with fresh dataset seed `20261221`.
 
-1. Qwen team. *Qwen2.5-7B-Instruct* (`a09a35458c702b33eeacc393d103063234e8bc28`). https://huggingface.co/Qwen/Qwen2.5-7B-Instruct
+1. Qwen team. *Qwen2.5-32B-Instruct* (`5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd`). https://huggingface.co/Qwen/Qwen2.5-32B-Instruct
 2. Fred Zhang and Neel Nanda. *Towards Best Practices of Activation Patching in Language Models: Metrics and Methods*. ICLR 2024. https://arxiv.org/abs/2309.16042v2
