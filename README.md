@@ -1,9 +1,11 @@
-# ESR-001..003: Minimal Self-Modeling Pilot
+# ESR-001..005: Minimal Self-Modeling Pilot
 
 Implementation of [SPEC.md](SPEC.md) (Protocol v1.2):
-- **ESR-001 (`results/esr001_qwen25_7b/`):** Completed on `Qwen/Qwen2.5-7B-Instruct` (`a09a35458c702b33eeacc393d103063234e8bc28`); passed all instrument/formatting smoke checks (`0.0` hook diff, `99.996%` two-word probability mass) and stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.75%` clean accuracy).
-- **ESR-002 (`results/esr002_qwen25_32b/`):** Completed on `Qwen/Qwen2.5-32B-Instruct` (`5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd`); passed all smoke checks (`0.0` hook diff, `99.9997%` two-word probability mass) and stopped cleanly at the pre-discovery 90% Behavioral Gate (`77.00%` clean accuracy: `80.0%` greedy-aligned, `74.0%` non-greedy, `83.5%` congruent-order, `70.5%` reversed-order).
-- **ESR-003 (`results/esr003_qwen25_72b/`):** Versioned 72B scale follow-on running the identical Protocol v1.2 harness on `Qwen/Qwen2.5-72B-Instruct` (`495f39366efef23836d0cfae4fbe635880d2be31`, 80 layers `0..79`, `bfloat16` across `8 x NVIDIA L4` 192 GB VRAM).
+- **ESR-001 (`results/esr001_qwen25_7b/`):** `Qwen/Qwen2.5-7B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.75%` clean accuracy).
+- **ESR-002 (`results/esr002_qwen25_32b/`):** `Qwen/Qwen2.5-32B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`77.00%` clean accuracy: `83.5%` congruent-order, `70.5%` reversed-order).
+- **ESR-003 (`results/esr003_qwen25_72b/`):** `Qwen/Qwen2.5-72B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`83.75%` clean accuracy: `89.5%` congruent-order, `78.0%` reversed-order; `83.5%` greedy-aligned vs `84.0%` non-greedy).
+- **ESR-004 (`results/esr004_qwen3_32b/`):** `Qwen/Qwen3-32B` (`9216db5781bf21249d130ec9da846c4624c16137`, `enable_thinking=False` non-thinking mode, 64 layers).
+- **ESR-005 (`results/esr005_olmo31_32b/`):** `allenai/Olmo-3.1-32B-Instruct` (`ac0587e4a7744a551c059d8cd17ba220bc940dae`, independent open-data family, 64 layers).
 
 ## Repository layout
 
@@ -20,7 +22,7 @@ uv run --frozen pytest -v
 
 ---
 
-## Step-by-Step GCP CUDA Execution Guide (ESR-003: `g2-standard-96` `8 x NVIDIA L4` 192 GB VRAM)
+## Step-by-Step GCP CUDA Execution Guide (`g2-standard-48` `4 x NVIDIA L4` 96 GB VRAM)
 
 This workflow uses an **NVIDIA L4 (24 GB VRAM, `bfloat16`)** VM (`g2-standard-4`, ~$0.70/hr; expected runtime < 10 minutes, < $0.20 total) on **Ubuntu 24.04** (which ships `git 2.43+` with full `sha256` repo support) and transfers the repository via `git bundle` so **zero GitHub credentials are placed on the rented VM**.
 
@@ -48,8 +50,8 @@ export GCP_VM="esr001-gpu"
 
 gcloud compute instances create "$GCP_VM" \
   --zone="$GCP_ZONE" \
-  --machine-type=g2-standard-96 \
-  --accelerator=type=nvidia-l4,count=8 \
+  --machine-type=g2-standard-48 \
+  --accelerator=type=nvidia-l4,count=4 \
   --maintenance-policy=TERMINATE \
   --image-family=ubuntu-2404-lts-amd64 \
   --image-project=ubuntu-os-cloud \

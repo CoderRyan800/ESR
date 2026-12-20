@@ -19,12 +19,25 @@ def qwen_tokenizer():
 
 @pytest.fixture(scope="module")
 def verified_dataset(qwen_tokenizer):
-    scored_ids = esr001.verify_vocabularies(qwen_tokenizer)
-    dev_bundles, test_bundles = esr001.build_bundles()
+    exp = esr001.EXPERIMENTS[esr001.DEFAULT_EXP_KEY]
+    tkw = exp.chat_kwargs()
+    scored_ids = esr001.verify_vocabularies(qwen_tokenizer, template_kwargs=tkw)
+    dev_bundles, test_bundles = esr001.build_bundles(seed=exp.dataset_seed)
     dev_cases, test_cases = esr001.render_all_and_assert_disjoint(
-        dev_bundles, test_bundles, qwen_tokenizer, scored_ids
+        dev_bundles, test_bundles, qwen_tokenizer, scored_ids, template_kwargs=tkw
     )
     return scored_ids, dev_bundles, test_bundles, dev_cases, test_cases
+
+
+def test_olmo31_500_bundle_tokenization():
+    exp = esr001.EXPERIMENTS["esr005"]
+    tok = AutoTokenizer.from_pretrained(exp.model_id, revision=exp.model_revision)
+    scored_ids = esr001.verify_vocabularies(tok, template_kwargs=exp.chat_kwargs())
+    dev_b, test_b = esr001.build_bundles(seed=exp.dataset_seed)
+    dev_c, test_c = esr001.render_all_and_assert_disjoint(
+        dev_b, test_b, tok, scored_ids, template_kwargs=exp.chat_kwargs()
+    )
+    assert len(dev_c) == 400 and len(test_c) == 1600
 
 
 def _init_sha256_repo(repo: Path) -> None:
@@ -94,6 +107,7 @@ def test_per_pair_four_cell_balance_and_sibling_symmetry(qwen_tokenizer, verifie
                 v1=b.v1,
                 v2=b.v2,
                 expected_vault=perm[c.peer_channel],
+                template_kwargs=esr001.EXPERIMENTS[esr001.DEFAULT_EXP_KEY].chat_kwargs(),
             )
             assert cases[i ^ 2].receiver == explicit_opp
 

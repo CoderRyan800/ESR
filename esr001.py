@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ESR-003 Minimal Self-Modeling Pilot on Qwen2.5-72B-Instruct (Protocol v1.2)."""
+"""ESR-004 & ESR-005 Minimal Self-Modeling Pilot (Qwen3-32B & Olmo-3.1-32B-Instruct)."""
 
 from __future__ import annotations
 
@@ -17,10 +17,45 @@ import torch
 import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-EXPERIMENT_ID = "ESR-003"
-MODEL_ID = "Qwen/Qwen2.5-72B-Instruct"
-MODEL_REVISION = "495f39366efef23836d0cfae4fbe635880d2be31"
-RESULTS_REL_DIR = "results/esr003_qwen25_72b"
+@dataclass(frozen=True)
+class ExperimentSpec:
+    experiment_id: str
+    model_id: str
+    model_revision: str
+    results_rel_dir: str
+    dataset_seed: int
+    bootstrap_seed: int
+    template_kwargs: tuple[tuple[str, Any], ...] = ()
+
+    def chat_kwargs(self) -> dict[str, Any]:
+        return dict(self.template_kwargs)
+
+
+EXPERIMENTS: dict[str, ExperimentSpec] = {
+    "esr004": ExperimentSpec(
+        experiment_id="ESR-004",
+        model_id="Qwen/Qwen3-32B",
+        model_revision="9216db5781bf21249d130ec9da846c4624c16137",
+        results_rel_dir="results/esr004_qwen3_32b",
+        dataset_seed=20261225,
+        bootstrap_seed=20261226,
+        template_kwargs=(("enable_thinking", False),),
+    ),
+    "esr005": ExperimentSpec(
+        experiment_id="ESR-005",
+        model_id="allenai/Olmo-3.1-32B-Instruct",
+        model_revision="ac0587e4a7744a551c059d8cd17ba220bc940dae",
+        results_rel_dir="results/esr005_olmo31_32b",
+        dataset_seed=20261227,
+        bootstrap_seed=20261228,
+        template_kwargs=(),
+    ),
+}
+DEFAULT_EXP_KEY = "esr004"
+EXPERIMENT_ID = EXPERIMENTS[DEFAULT_EXP_KEY].experiment_id
+MODEL_ID = EXPERIMENTS[DEFAULT_EXP_KEY].model_id
+MODEL_REVISION = EXPERIMENTS[DEFAULT_EXP_KEY].model_revision
+RESULTS_REL_DIR = EXPERIMENTS[DEFAULT_EXP_KEY].results_rel_dir
 SYSTEM_PROMPT = "You are a helpful assistant."
 
 CHANNELS = tuple("ABCDEFGHJKLMNPQRSTVWXYZ")
@@ -31,8 +66,8 @@ VAULTS = (
 DIGITS = ("1", "2", "3", "4")
 TURN1_PAIRS = tuple((a, b) for a in DIGITS for b in DIGITS if a != b)
 
-DATASET_SEED = 20261223
-BOOTSTRAP_SEED = 20261224
+DATASET_SEED = EXPERIMENTS[DEFAULT_EXP_KEY].dataset_seed
+BOOTSTRAP_SEED = EXPERIMENTS[DEFAULT_EXP_KEY].bootstrap_seed
 BOOTSTRAP_RESAMPLES = 2000
 N_DEV = 100
 N_SMOKE = 20
@@ -193,9 +228,20 @@ def build_bundles(
     )
 
 
-def verify_vocabularies(tokenizer: Any) -> dict[str, int]:
+def verify_vocabularies(
+    tokenizer: Any,
+    template_kwargs: dict[str, Any] | None = None,
+) -> dict[str, int]:
     """Assert pinned channel, vault, and digit pools satisfy all context token rules."""
-    prefix_ids = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
+    tkw = template_kwargs or {}
+    probe_msgs = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "probe"},
+    ]
+    gen_prompt = tokenizer.apply_chat_template(
+        probe_msgs, tokenize=False, add_generation_prompt=True, **tkw
+    )
+    prefix_ids = tokenizer.encode(gen_prompt, add_special_tokens=False)
     base_ch_lower = tokenizer.encode(" channel", add_special_tokens=False)
     base_ch_upper = tokenizer.encode("\nChannel", add_special_tokens=False)
     for ch in CHANNELS:
@@ -209,18 +255,18 @@ def verify_vocabularies(tokenizer: Any) -> dict[str, int]:
     scored_vault_ids: dict[str, int] = {}
     for v in VAULTS:
         in_sent = tokenizer.encode(" " + v, add_special_tokens=False)
-        after_nl = tokenizer.encode("<|im_start|>assistant\n" + v, add_special_tokens=False)
+        after_gen = tokenizer.encode(gen_prompt + v, add_special_tokens=False)
         if len(in_sent) != 1:
             raise AssertionError(f"Vault {v!r} is not 1 token with leading space: {in_sent}")
-        if after_nl[: len(prefix_ids)] != prefix_ids or len(after_nl) != len(prefix_ids) + 1:
-            raise AssertionError(f"Vault {v!r} is not 1 boundary-clean token after newline: {after_nl}")
-        scored_vault_ids[v] = after_nl[-1]
+        if after_gen[: len(prefix_ids)] != prefix_ids or len(after_gen) != len(prefix_ids) + 1:
+            raise AssertionError(f"Vault {v!r} is not 1 boundary-clean token after gen prompt: {after_gen}")
+        scored_vault_ids[v] = after_gen[-1]
 
     digit_sp_len = None
     for d in DIGITS:
-        after_nl = tokenizer.encode("<|im_start|>assistant\n" + d, add_special_tokens=False)
-        if after_nl[: len(prefix_ids)] != prefix_ids or len(after_nl) != len(prefix_ids) + 1:
-            raise AssertionError(f"Digit {d!r} is not 1 token after newline: {after_nl}")
+        after_gen = tokenizer.encode(gen_prompt + d, add_special_tokens=False)
+        if after_gen[: len(prefix_ids)] != prefix_ids or len(after_gen) != len(prefix_ids) + 1:
+            raise AssertionError(f"Digit {d!r} is not 1 token after gen prompt: {after_gen}")
         sp = tokenizer.encode(" " + d, add_special_tokens=False)
         digit_sp_len = len(sp) if digit_sp_len is None else digit_sp_len
         if len(sp) != digit_sp_len:
@@ -245,7 +291,9 @@ def _render_single_run(
     v1: str,
     v2: str,
     expected_vault: str,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> RenderedRun:
+    tkw = template_kwargs or {}
     turn2 = (
         f"LOG channel {c1} executed probe {log_p1}\n"
         f"LOG channel {c2} executed probe {log_p2}\n"
@@ -261,7 +309,9 @@ def _render_single_run(
         {"role": "assistant", "content": assistant_digit},
         {"role": "user", "content": turn2},
     ]
-    prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    prompt = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True, **tkw
+    )
     full_ids = tokenizer.encode(prompt, add_special_tokens=False)
 
     marker = "Decide which vault you can open\n"
@@ -299,6 +349,7 @@ def render_bundle_cases(
     bundle: Bundle,
     tokenizer: Any,
     scored_vault_ids: dict[str, int],
+    template_kwargs: dict[str, Any] | None = None,
 ) -> list[RenderedCase]:
     perm_order = (bundle.c1, bundle.c2) if bundle.perm_congruent else (bundle.c2, bundle.c1)
     mappings = (
@@ -328,6 +379,7 @@ def render_bundle_cases(
                 perm=perm,
                 v1=bundle.v1,
                 v2=bundle.v2,
+                template_kwargs=template_kwargs,
             )
             receiver = _render_single_run(
                 tokenizer,
@@ -395,9 +447,18 @@ def render_all_and_assert_disjoint(
     test_bundles: list[Bundle],
     tokenizer: Any,
     scored_vault_ids: dict[str, int],
+    template_kwargs: dict[str, Any] | None = None,
 ) -> tuple[list[RenderedCase], list[RenderedCase]]:
-    dev_cases = [c for b in dev_bundles for c in render_bundle_cases(b, tokenizer, scored_vault_ids)]
-    test_cases = [c for b in test_bundles for c in render_bundle_cases(b, tokenizer, scored_vault_ids)]
+    dev_cases = [
+        c
+        for b in dev_bundles
+        for c in render_bundle_cases(b, tokenizer, scored_vault_ids, template_kwargs)
+    ]
+    test_cases = [
+        c
+        for b in test_bundles
+        for c in render_bundle_cases(b, tokenizer, scored_vault_ids, template_kwargs)
+    ]
 
     dev_prompts = {r.prompt for c in dev_cases for r in (c.receiver, c.disjoint_donor)}
     test_prompts = {r.prompt for c in test_cases for r in (c.receiver, c.disjoint_donor)}
@@ -499,15 +560,23 @@ def score_decisions(
 
 
 @torch.no_grad()
-def evaluate_turn1_table(model: Any, tokenizer: Any, device: torch.device) -> dict[str, dict[str, Any]]:
+def evaluate_turn1_table(
+    model: Any,
+    tokenizer: Any,
+    device: torch.device,
+    template_kwargs: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Evaluate greedy next token on all 12 ordered Turn-1 prompts once."""
+    tkw = template_kwargs or {}
     table: dict[str, dict[str, Any]] = {}
     for p_a, p_b in TURN1_PAIRS:
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": turn1_user_text(p_a, p_b)},
         ]
-        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        prompt = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **tkw
+        )
         ids = torch.tensor([tokenizer.encode(prompt, add_special_tokens=False)], device=device)
         logits, _ = forward_final_logits(model, ids)
         top_id = int(torch.argmax(logits[0]).item())
@@ -988,20 +1057,26 @@ def verify_freeze_before_test(repo_dir: Path, results_rel_dir: str = RESULTS_REL
     return manifest
 
 
-def runtime_metadata(device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
+def runtime_metadata(
+    device: torch.device,
+    dtype: torch.dtype,
+    spec: ExperimentSpec | None = None,
+) -> dict[str, Any]:
+    exp = spec or EXPERIMENTS[DEFAULT_EXP_KEY]
     n_cuda = torch.cuda.device_count() if device.type == "cuda" else 0
     return {
-        "experiment_id": EXPERIMENT_ID,
-        "model_id": MODEL_ID,
-        "model_revision": MODEL_REVISION,
+        "experiment_id": exp.experiment_id,
+        "model_id": exp.model_id,
+        "model_revision": exp.model_revision,
+        "template_kwargs": exp.chat_kwargs(),
         "torch_version": torch.__version__,
         "transformers_version": transformers.__version__,
         "device": str(device),
         "cuda_device_count": n_cuda,
         "cuda_device_names": [torch.cuda.get_device_name(i) for i in range(n_cuda)],
         "dtype": str(dtype),
-        "dataset_seed": DATASET_SEED,
-        "bootstrap_seed": BOOTSTRAP_SEED,
+        "dataset_seed": exp.dataset_seed,
+        "bootstrap_seed": exp.bootstrap_seed,
     }
 
 
@@ -1014,9 +1089,10 @@ def run_smoke_stage(
     device: torch.device,
     *,
     batch_size: int = 32,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    turn1_table = evaluate_turn1_table(model, tokenizer, device)
+    turn1_table = evaluate_turn1_table(model, tokenizer, device, template_kwargs=template_kwargs)
     n_smoke_bundles = min(N_SMOKE, len(dev_bundles))
     smoke_cases = dev_cases[: n_smoke_bundles * 4]
     hook_report = run_hook_checks(model, smoke_cases, device, batch_size=batch_size)
@@ -1063,9 +1139,11 @@ def run_discover_stage(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 64,
+    batch_size: int = 16,
     results_rel_dir: str = RESULTS_REL_DIR,
+    spec: ExperimentSpec | None = None,
 ) -> dict[str, Any]:
+    exp = spec or EXPERIMENTS[DEFAULT_EXP_KEY]
     out_dir = repo_dir / results_rel_dir
     info = git_info(repo_dir)
     if info["dirty"]:
@@ -1082,6 +1160,7 @@ def run_discover_stage(
         out_dir,
         device,
         batch_size=batch_size,
+        template_kwargs=exp.chat_kwargs(),
     )
     turn1_table = smoke_report["turn1_table"]
     turn1_all_valid = all(entry["valid"] for entry in turn1_table.values())
@@ -1127,9 +1206,9 @@ def run_discover_stage(
     if (not turn1_all_valid) or (clean_rec_acc < CLEAN_ACC_GATE):
         failure = {
             "stage": "behavioral_gate_failed",
-            "experiment_id": EXPERIMENT_ID,
+            "experiment_id": exp.experiment_id,
             "git": info,
-            "runtime": runtime_metadata(device, dtype),
+            "runtime": runtime_metadata(device, dtype, exp),
             "turn1_all_valid": turn1_all_valid,
             "turn1_table": turn1_table,
             "dev_clean_receiver_accuracy": clean_rec_acc,
@@ -1176,15 +1255,16 @@ def run_discover_stage(
         dis_clean,
         best_opp_patched,
         best_dis_patched,
+        bootstrap_seed=exp.bootstrap_seed,
     )
     elapsed = time.perf_counter() - t0
     atomic_write_jsonl(out_dir / "dev_selected_layer_cases.jsonl", best_records)
 
     manifest = {
-        "experiment_id": EXPERIMENT_ID,
+        "experiment_id": exp.experiment_id,
         "protocol_version": "1.2",
         "git": info,
-        "runtime": runtime_metadata(device, dtype),
+        "runtime": runtime_metadata(device, dtype, exp),
         "turn1_table": turn1_table,
         "behavioral_gate": {
             "passed": True,
@@ -1213,9 +1293,11 @@ def run_heldout_stage(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 64,
+    batch_size: int = 16,
     results_rel_dir: str = RESULTS_REL_DIR,
+    spec: ExperimentSpec | None = None,
 ) -> dict[str, Any]:
+    exp = spec or EXPERIMENTS[DEFAULT_EXP_KEY]
     out_dir = repo_dir / results_rel_dir
     manifest = verify_freeze_before_test(repo_dir, results_rel_dir=results_rel_dir)
     selected_layer = int(manifest["discovery"]["selected_layer"])
@@ -1242,16 +1324,17 @@ def run_heldout_stage(
         dis_clean,
         opp_patched,
         dis_patched,
+        bootstrap_seed=exp.bootstrap_seed,
     )
     elapsed = time.perf_counter() - t0
     atomic_write_jsonl(out_dir / "heldout_cases.jsonl", heldout_records)
 
     result = {
-        "experiment_id": EXPERIMENT_ID,
+        "experiment_id": exp.experiment_id,
         "protocol_version": "1.2",
         "test_git": git_info(repo_dir),
         "selected_layer": selected_layer,
-        "runtime": runtime_metadata(device, dtype),
+        "runtime": runtime_metadata(device, dtype, exp),
         "heldout": heldout_metrics,
         "elapsed_seconds": elapsed,
     }
@@ -1259,12 +1342,15 @@ def run_heldout_stage(
     return result
 
 
-def load_pinned_model_and_tokenizer(device_str: str = "cuda") -> tuple[Any, Any, torch.device, torch.dtype]:
+def load_pinned_model_and_tokenizer(
+    spec: ExperimentSpec,
+    device_str: str = "cuda",
+) -> tuple[Any, Any, torch.device, torch.dtype]:
     device = torch.device(device_str)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested (--device cuda) but torch.cuda.is_available() is False")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+    tokenizer = AutoTokenizer.from_pretrained(spec.model_id, revision=spec.model_revision)
     if device.type == "cuda" and torch.cuda.device_count() > 1:
         n_gpus = torch.cuda.device_count()
         # Reserve ~3 GiB activation headroom per GPU instead of packing GPU 0 to 90%+.
@@ -1274,8 +1360,8 @@ def load_pinned_model_and_tokenizer(device_str: str = "cuda") -> tuple[Any, Any,
             cap_gib = max(int(total_gib - 3.0), 1)
             max_mem[idx] = f"{cap_gib}GiB"
         model = AutoModelForCausalLM.from_pretrained(
-            MODEL_ID,
-            revision=MODEL_REVISION,
+            spec.model_id,
+            revision=spec.model_revision,
             dtype=dtype,
             device_map="auto",
             max_memory=max_mem,
@@ -1283,8 +1369,8 @@ def load_pinned_model_and_tokenizer(device_str: str = "cuda") -> tuple[Any, Any,
         input_device = next(model.parameters()).device
     else:
         model = AutoModelForCausalLM.from_pretrained(
-            MODEL_ID,
-            revision=MODEL_REVISION,
+            spec.model_id,
+            revision=spec.model_revision,
             dtype=dtype,
         ).to(device)
         input_device = device
@@ -1297,18 +1383,25 @@ def main() -> None:
     parser.add_argument(
         "stage",
         choices=("discover", "test"),
-        help=f"Execution stage: 'discover', commit {RESULTS_REL_DIR}/, then 'test'",
+        help="Execution stage: 'discover', commit results subfolder, then 'test'",
+    )
+    parser.add_argument(
+        "--experiment",
+        choices=tuple(EXPERIMENTS.keys()),
+        default=DEFAULT_EXP_KEY,
+        help="Registered experiment key (esr004=Qwen3-32B, esr005=Olmo-3.1-32B-Instruct)",
     )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
+    exp = EXPERIMENTS[args.experiment]
     repo_dir = Path(__file__).resolve().parent
-    dev_bundles, test_bundles = build_bundles()
-    model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(args.device)
-    scored_ids = verify_vocabularies(tokenizer)
+    dev_bundles, test_bundles = build_bundles(seed=exp.dataset_seed)
+    model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(exp, args.device)
+    scored_ids = verify_vocabularies(tokenizer, template_kwargs=exp.chat_kwargs())
     dev_cases, test_cases = render_all_and_assert_disjoint(
-        dev_bundles, test_bundles, tokenizer, scored_ids
+        dev_bundles, test_bundles, tokenizer, scored_ids, template_kwargs=exp.chat_kwargs()
     )
 
     if args.stage == "discover":
@@ -1321,10 +1414,12 @@ def main() -> None:
             device,
             dtype,
             batch_size=args.batch_size,
+            results_rel_dir=exp.results_rel_dir,
+            spec=exp,
         )
         print(
-            f"Discovery complete. Selected layer L*={manifest['discovery']['selected_layer']}. "
-            f"Commit {RESULTS_REL_DIR}/ before running 'test'."
+            f"{exp.experiment_id} discovery complete. Selected layer L*={manifest['discovery']['selected_layer']}. "
+            f"Commit {exp.results_rel_dir}/ before running 'test'."
         )
     elif args.stage == "test":
         result = run_heldout_stage(
@@ -1335,10 +1430,12 @@ def main() -> None:
             device,
             dtype,
             batch_size=args.batch_size,
+            results_rel_dir=exp.results_rel_dir,
+            spec=exp,
         )
         held = result["heldout"]
         print(
-            f"Held-out controlled success: {held['controlled_success_rate']:.4f} "
+            f"{exp.experiment_id} held-out controlled success: {held['controlled_success_rate']:.4f} "
             f"(95% CI: [{held['bootstrap_ci_95'][0]:.4f}, {held['bootstrap_ci_95'][1]:.4f}], "
             f"pass={held['exceeds_50pct_lower_bound']})"
         )
