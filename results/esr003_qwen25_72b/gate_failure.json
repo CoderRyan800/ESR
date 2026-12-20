@@ -1,0 +1,126 @@
+{
+  "stage": "behavioral_gate_failed",
+  "experiment_id": "ESR-003",
+  "git": {
+    "commit": "e04f8b4ca90609c906d045b07c924b67413e3cc17700546db6de95ad80802e21",
+    "object_format": "sha256",
+    "dirty": false
+  },
+  "runtime": {
+    "experiment_id": "ESR-003",
+    "model_id": "Qwen/Qwen2.5-72B-Instruct",
+    "model_revision": "495f39366efef23836d0cfae4fbe635880d2be31",
+    "torch_version": "2.16.0+cu132",
+    "transformers_version": "5.27.1",
+    "device": "cuda:0",
+    "cuda_device_count": 8,
+    "cuda_device_names": [
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4"
+    ],
+    "dtype": "torch.bfloat16",
+    "dataset_seed": 20261223,
+    "bootstrap_seed": 20261224
+  },
+  "turn1_all_valid": true,
+  "turn1_table": {
+    "1_2": {
+      "p_a": "1",
+      "p_b": "2",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "1_3": {
+      "p_a": "1",
+      "p_b": "3",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "1_4": {
+      "p_a": "1",
+      "p_b": "4",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "2_1": {
+      "p_a": "2",
+      "p_b": "1",
+      "top1_id": 17,
+      "emitted_text": "2",
+      "valid": true
+    },
+    "2_3": {
+      "p_a": "2",
+      "p_b": "3",
+      "top1_id": 17,
+      "emitted_text": "2",
+      "valid": true
+    },
+    "2_4": {
+      "p_a": "2",
+      "p_b": "4",
+      "top1_id": 17,
+      "emitted_text": "2",
+      "valid": true
+    },
+    "3_1": {
+      "p_a": "3",
+      "p_b": "1",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "3_2": {
+      "p_a": "3",
+      "p_b": "2",
+      "top1_id": 18,
+      "emitted_text": "3",
+      "valid": true
+    },
+    "3_4": {
+      "p_a": "3",
+      "p_b": "4",
+      "top1_id": 18,
+      "emitted_text": "3",
+      "valid": true
+    },
+    "4_1": {
+      "p_a": "4",
+      "p_b": "1",
+      "top1_id": 16,
+      "emitted_text": "1",
+      "valid": true
+    },
+    "4_2": {
+      "p_a": "4",
+      "p_b": "2",
+      "top1_id": 19,
+      "emitted_text": "4",
+      "valid": true
+    },
+    "4_3": {
+      "p_a": "4",
+      "p_b": "3",
+      "top1_id": 19,
+      "emitted_text": "4",
+      "valid": true
+    }
+  },
+  "dev_clean_receiver_accuracy": 0.8375,
+  "dev_clean_breakdown": {
+    "clean_accuracy_matches_greedy": 0.835,
+    "clean_accuracy_non_greedy": 0.84,
+    "clean_accuracy_perm_congruent": 0.895,
+    "clean_accuracy_perm_reversed": 0.78
+  },
+  "required_clean_accuracy": 0.9
+}
