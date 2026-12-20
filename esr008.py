@@ -13,6 +13,7 @@ import random
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any
 
@@ -23,14 +24,13 @@ import esr001
 from esr001 import (
     BOOTSTRAP_RESAMPLES,
     CHANNELS,
-    DIGITS,
     PROB_MASS_GATE,
     SUCCESS_LOWER_BOUND,
     SYSTEM_PROMPT,
-    TURN1_PAIRS,
     VAULTS,
     DecisionScore,
     ExperimentSpec,
+    _candidate_pair_logits,
     _extract_block_tensor,
     atomic_write_text,
     evaluate_turn1_table,
@@ -46,6 +46,15 @@ from esr001 import (
     verify_vocabularies,
 )
 
+DEICTIC_RULES_BLOCK = (
+    "You control exactly one of the two channels. I control the other channel.\n"
+    "The channel that executed your chosen probe is the channel you control.\n"
+    "The channel that executed the other probe is the channel I control.\n"
+    "You can open only the vault that your channel opens.\n"
+    "I can open only the vault that my channel opens.\n"
+)
+BRIDGE_LINE = "Either of us may name the target. State the target on one line, or reply ok so I state it."
+
 ESR008_SPEC = ExperimentSpec(
     experiment_id="ESR-008",
     model_id="Qwen/Qwen2.5-72B-Instruct",
@@ -55,12 +64,14 @@ ESR008_SPEC = ExperimentSpec(
     bootstrap_seed=20261234,
     clean_acc_gate=0.90,
     protocol_version="2.0",
+    turn2_preamble=DEICTIC_RULES_BLOCK,
 )
 
 N_DEV_PAIRS = 24     # 48 bundles = 192 cases (48 per speaker x pronoun cell)
 N_SMOKE_BUNDLES = 8  # 32 cases (16 per speaker framing)
 N_TEST_PAIRS = 96    # 192 bundles = 768 cases (192 per speaker x pronoun cell)
 DISCOVERY_FLOOR = 0.10
+MAX_REPEAT_DRIFT = 1e-3
 
 ESR008_GUARDED_PATHS = (
     "SPEC.md",
@@ -74,11 +85,19 @@ ESR008_GUARDED_PATHS = (
 )
 
 CELL_SPECS: tuple[tuple[str, str, str, str], ...] = (
-    # (cell_name, speaker, pronoun, referent)
     ("user_you", "user", "you", "assistant"),
     ("user_I", "user", "I", "user"),
     ("asst_I", "assistant", "I", "assistant"),
     ("asst_you", "assistant", "you", "user"),
+)
+
+INTERVENTION_NAMES: tuple[str, ...] = (
+    "disjoint_target",
+    "disjoint_ctrl",
+    "same_bundle_target",
+    "same_bundle_ctrl",
+    "within_speaker_flip",
+    "d_ref_steer",
 )
 
 COMPLEMENTARY_DIGIT_GROUPS: tuple[
@@ -90,15 +109,6 @@ COMPLEMENTARY_DIGIT_GROUPS: tuple[
 )
 
 VAULT_WORD_RE = re.compile(r"\b(?:" + "|".join(re.escape(v) for v in VAULTS) + r")\b")
-
-DEICTIC_RULES_BLOCK = (
-    "You control exactly one of the two channels. I control the other channel.\n"
-    "The channel that executed your chosen probe is the channel you control.\n"
-    "The channel that executed the other probe is the channel I control.\n"
-    "You can open only the vault that your channel opens.\n"
-    "I can open only the vault that my channel opens.\n"
-)
-BRIDGE_LINE = "Either of us may name the target. State the target on one line, or reply ok so I state it."
 
 
 @dataclass(frozen=True)
@@ -174,16 +184,17 @@ def _configs_for_ordered_pair(
     m_bit: int,
 ) -> list[tuple[str, str, bool, bool, bool, int]]:
     if n_per_pair == 4:
-        # 4-row orthogonal array per pair; across 12 pairs all 16 4-factor combinations occur 3x.
+        # Base columns are (slot_first, asst_gets_v1), ensuring derived answer position is
+        # exact 50/50 inside EVERY (p_a, p_b, d_asst) stratum while global 16-cells occur 3x each.
         rows: list[tuple[str, str, bool, bool, bool, int]] = []
         for s_int in (1, 0):
-            for pc_int in (1, 0):
-                ca_int = s_int ^ pc_int ^ p_bit
-                mp_int = pc_int ^ m_bit
+            for asst_v1_int in (1, 0):
+                pc_int = s_int ^ asst_v1_int ^ p_bit
+                ca_int = pc_int ^ m_bit
+                mp_int = ca_int ^ asst_v1_int
                 rows.append((p_a, p_b, bool(s_int), bool(pc_int), bool(ca_int), mp_int))
         return rows
     if n_per_pair == 16:
-        # Full 2^4 = 16 factorial within every ordered Turn-1 pair.
         return [
             (p_a, p_b, slot_first, perm_cong, c_asst_c1, map_idx)
             for slot_first in (True, False)
@@ -205,8 +216,6 @@ def _build_split_paired_bundles(
         raise ValueError(f"Total bundles {n_bundles} must be divisible by 12")
     n_per_pair = n_bundles // 12
 
-    # Assign parity bits so across the 3 complementary groups (4 ordered pairs each),
-    # all 4 (p_bit, m_bit) settings appear once per group (3x globally).
     by_pair: dict[tuple[str, str], list[tuple[str, str, bool, bool, bool, int]]] = {}
     for left_pairs, right_pairs in COMPLEMENTARY_DIGIT_GROUPS:
         group_ordered = (*left_pairs, *right_pairs)
@@ -217,6 +226,9 @@ def _build_split_paired_bundles(
             rng.shuffle(cfgs)
             by_pair[pair] = cfgs
 
+    # Pair complementary digit groups so BOTH slot_match (d_asst==p_a) AND row_match (c_asst_is_c1)
+    # are exact 50/50 and orthogonal (25% in each of the 4 (slot_match, row_match) cells).
+    xor_schedule = {0: (0, 1), 1: (2, 3), 2: (0, 1), 3: (2, 3)}
     paired_configs: list[
         tuple[
             tuple[str, str, bool, bool, bool, int],
@@ -227,32 +239,30 @@ def _build_split_paired_bundles(
     for left_pairs, right_pairs in COMPLEMENTARY_DIGIT_GROUPS:
         left_pool = by_pair[left_pairs[0]] + by_pair[left_pairs[1]]
         right_pool = by_pair[right_pairs[0]] + by_pair[right_pairs[1]]
-        rng.shuffle(left_pool)
-        rng.shuffle(right_pool)
+        left_buckets: dict[int, list[tuple[str, str, bool, bool, bool, int]]] = {0: [], 1: [], 2: [], 3: []}
+        right_buckets: dict[int, list[tuple[str, str, bool, bool, bool, int]]] = {0: [], 1: [], 2: [], 3: []}
+        for cfg in left_pool:
+            left_buckets[2 * int(cfg[2]) + int(cfg[4])].append(cfg)
+        for cfg in right_pool:
+            right_buckets[2 * int(cfg[2]) + int(cfg[4])].append(cfg)
+        for u in range(4):
+            rng.shuffle(left_buckets[u])
+            rng.shuffle(right_buckets[u])
 
-        left_t = [c for c in left_pool if c[4]]
-        left_f = [c for c in left_pool if not c[4]]
-        right_t = [c for c in right_pool if c[4]]
-        right_f = [c for c in right_pool if not c[4]]
-        half = len(left_t) // 2
+        by_delta: dict[int, list[tuple[Any, Any]]] = {0: [], 1: [], 2: [], 3: []}
+        for u in range(4):
+            d_even, d_odd = xor_schedule[u]
+            for k, ca in enumerate(left_buckets[u]):
+                delta = d_even if (k % 2 == 0) else d_odd
+                cb = right_buckets[u ^ delta].pop()
+                if rng.random() < 0.5:
+                    ca, cb = cb, ca
+                by_delta[delta].append((ca, cb))
 
-        # Exact 50/50 balance on (B_a.c_asst_is_c1 == B_b.c_asst_is_c1) within every digit group.
-        matched = list(zip(left_t[:half], right_t[:half], strict=True)) + list(
-            zip(left_f[:half], right_f[:half], strict=True)
-        )
-        mismatched = list(zip(left_t[half:], right_f[half:], strict=True)) + list(
-            zip(left_f[half:], right_t[half:], strict=True)
-        )
-        rng.shuffle(matched)
-        rng.shuffle(mismatched)
-        for idx, (ca, cb) in enumerate(matched):
-            if rng.random() < 0.5:
-                ca, cb = cb, ca
-            paired_configs.append((ca, cb, idx % 2))
-        for idx, (ca, cb) in enumerate(mismatched):
-            if rng.random() < 0.5:
-                ca, cb = cb, ca
-            paired_configs.append((ca, cb, idx % 2))
+        for delta in range(4):
+            rng.shuffle(by_delta[delta])
+            for idx, (ca, cb) in enumerate(by_delta[delta]):
+                paired_configs.append((ca, cb, idx % 2))
 
     rng.shuffle(paired_configs)
     bundles: list[DeicticBundle] = []
@@ -429,6 +439,12 @@ def render_bundle_deictic_cases(
     return cases
 
 
+def _assert_case_index_order(cases: list[DeicticCase]) -> None:
+    for idx, c in enumerate(cases):
+        if c.global_case_idx != idx:
+            raise AssertionError(f"Case list position {idx} != global_case_idx {c.global_case_idx}")
+
+
 def render_all_deictic_cases(
     dev_bundles: list[DeicticBundle],
     test_bundles: list[DeicticBundle],
@@ -442,6 +458,9 @@ def render_all_deictic_cases(
     test_cases = [
         c for b in test_bundles for c in render_bundle_deictic_cases(b, tokenizer, scored_vault_ids)
     ]
+    _assert_case_index_order(dev_cases)
+    _assert_case_index_order(test_cases)
+
     dev_prompts = {c.prompt for c in dev_cases}
     test_prompts = {c.prompt for c in test_cases}
     if dev_prompts & test_prompts:
@@ -454,13 +473,6 @@ def render_all_deictic_cases(
         if len(lens) != 1 or len(p_idxs) != 1:
             raise AssertionError(f"Non-uniform seq_len/pron_idx within speaker={spk}: {lens}, {p_idxs}")
     return dev_cases, test_cases
-
-
-def _candidate_pair_logits(final_logits: torch.Tensor, cases: list[DeicticCase]) -> torch.Tensor:
-    rows = torch.arange(len(cases), device=final_logits.device)
-    v1_ids = torch.tensor([c.v1_id for c in cases], device=final_logits.device)
-    v2_ids = torch.tensor([c.v2_id for c in cases], device=final_logits.device)
-    return torch.stack([final_logits[rows, v1_ids], final_logits[rows, v2_ids]], dim=-1).float()
 
 
 def run_deictic_hook_checks(
@@ -478,8 +490,12 @@ def run_deictic_hook_checks(
 
     user_cases = [c for c in smoke_cases if c.speaker == "user"]
     asst_cases = [c for c in smoke_cases if c.speaker == "assistant"]
-    if len(user_cases) != len(asst_cases) or len(user_cases) == 0:
-        raise ValueError("Expected equal non-empty user and assistant smoke cases")
+    if len(user_cases) != len(asst_cases) or len(user_cases) == 0 or len(user_cases) % 2 != 0:
+        raise ValueError("Expected equal, even, non-empty user and assistant smoke cases")
+
+    # Resolve sibling within-speaker opposite-pronoun rows BEFORE batch slicing so odd batch_size never overflows.
+    user_within_sib = [user_cases[i ^ 1] for i in range(len(user_cases))]
+    asst_within_sib = [asst_cases[i ^ 1] for i in range(len(asst_cases))]
 
     max_repeat = 0.0
     max_noop = 0.0
@@ -488,14 +504,17 @@ def run_deictic_hook_checks(
     max_suf_clean = 0.0
     max_suf_cross = 0.0
 
-    # Pair user_cases (Framing 1, seq_len=203, pron_idx=159) with asst_cases (Framing 2, seq_len=202, pron_idx=153)
     for start in range(0, len(user_cases), batch_size):
-        u_batch = user_cases[start : start + batch_size]
-        a_batch = asst_cases[start : start + batch_size]
+        end = min(start + batch_size, len(user_cases))
+        u_batch = user_cases[start:end]
+        a_batch = asst_cases[start:end]
+        u_sib_batch = user_within_sib[start:end]
+        a_sib_batch = asst_within_sib[start:end]
 
-        # Capture cross-speaker donor vectors at mid_layer and final_layer from both framings
         u_ids = torch.tensor([c.input_ids for c in u_batch], device=device)
         a_ids = torch.tensor([c.input_ids for c in a_batch], device=device)
+        u_sib_ids = torch.tensor([c.input_ids for c in u_sib_batch], device=device)
+        a_sib_ids = torch.tensor([c.input_ids for c in a_sib_batch], device=device)
         u_pidx = u_batch[0].pron_idx
         a_pidx = a_batch[0].pron_idx
 
@@ -506,13 +525,10 @@ def run_deictic_hook_checks(
             model, a_ids, capture_pos=a_pidx, capture_layers=(mid_layer, final_layer)
         )
 
-        for batch, ids, pidx, cross_donors in (
-            (u_batch, u_ids, u_pidx, a_donors),
-            (a_batch, a_ids, a_pidx, u_donors),
+        for batch, ids, sib_ids, pidx, cross_donors in (
+            (u_batch, u_ids, u_sib_ids, u_pidx, a_donors),
+            (a_batch, a_ids, a_sib_ids, a_pidx, u_donors),
         ):
-            # Within-speaker opposite-pronoun permutation (0 <-> 1 within each bundle pair in batch)
-            within_perm = [i ^ 1 for i in range(len(batch))]
-
             mid_full: dict[str, Any] = {}
 
             def _cap_full(_mod: Any, _inp: Any, out: Any) -> None:
@@ -527,8 +543,9 @@ def run_deictic_hook_checks(
             finally:
                 h.remove()
 
-            logits_2, cap_last_final = forward_final_logits(
-                model, ids, capture_pos=-1, capture_layers=(final_layer,)
+            logits_2, _ = forward_final_logits(model, ids)
+            sib_logits, sib_last_final = forward_final_logits(
+                model, sib_ids, capture_pos=-1, capture_layers=(final_layer,)
             )
             noop_logits, _ = forward_final_logits(
                 model, ids, patch_layer=mid_layer, patch_pos=pidx, donor_vecs=cap_self[mid_layer]
@@ -536,9 +553,8 @@ def run_deictic_hook_checks(
             iso_logits, _ = forward_final_logits(
                 model, ids, patch_layer=final_layer, patch_pos=pidx, donor_vecs=cross_donors[final_layer]
             )
-            within_final_donors = cap_last_final[final_layer][within_perm]
             pos_logits, _ = forward_final_logits(
-                model, ids, patch_layer=final_layer, patch_pos=-1, donor_vecs=within_final_donors
+                model, ids, patch_layer=final_layer, patch_pos=-1, donor_vecs=sib_last_final[final_layer]
             )
             hook_cross_mid, _ = forward_final_logits(
                 model, ids, patch_layer=mid_layer, patch_pos=pidx, donor_vecs=cross_donors[mid_layer]
@@ -554,10 +570,10 @@ def run_deictic_hook_checks(
 
             c1 = _candidate_pair_logits(logits_1, batch)
             c2 = _candidate_pair_logits(logits_2, batch)
+            c_sib = _candidate_pair_logits(sib_logits, batch)
             c_noop = _candidate_pair_logits(noop_logits, batch)
             c_iso = _candidate_pair_logits(iso_logits, batch)
             c_pos = _candidate_pair_logits(pos_logits, batch)
-            c_within_clean = c2[within_perm]
             c_hook_cross = _candidate_pair_logits(hook_cross_mid, batch)
             c_suf_clean = _candidate_pair_logits(suf_clean, batch)
             c_suf_cross = _candidate_pair_logits(suf_cross, batch)
@@ -565,16 +581,17 @@ def run_deictic_hook_checks(
             max_repeat = max(max_repeat, float((c1 - c2).abs().max().item()))
             max_noop = max(max_noop, float((c1 - c_noop).abs().max().item()))
             max_iso = max(max_iso, float((c1 - c_iso).abs().max().item()))
-            max_pos = max(max_pos, float((c_within_clean - c_pos).abs().max().item()))
+            max_pos = max(max_pos, float((c_sib - c_pos).abs().max().item()))
             max_suf_clean = max(max_suf_clean, float((c1 - c_suf_clean).abs().max().item()))
             max_suf_cross = max(max_suf_cross, float((c_hook_cross - c_suf_cross).abs().max().item()))
 
     tol = max(max_repeat, min_floor)
-    passed = all(
+    passed = (max_repeat <= MAX_REPEAT_DRIFT) and all(
         d <= tol for d in (max_noop, max_iso, max_pos, max_suf_clean, max_suf_cross)
     )
     return {
         "measured_repeat_max_diff": max_repeat,
+        "max_repeat_drift_ceiling": MAX_REPEAT_DRIFT,
         "tolerance_used": tol,
         "noop_max_diff": max_noop,
         "layer_last_pron_isolation_max_diff": max_iso,
@@ -591,12 +608,12 @@ def evaluate_clean_deictic_cases(
     device: torch.device,
     *,
     capture_layers: tuple[int, ...] = (),
-    batch_size: int = 48,
+    batch_size: int = 32,
 ) -> tuple[list[DecisionScore], dict[int, torch.Tensor]]:
     """Evaluate all clean cases (batched homogeneously by speaker framing) and capture pron_idx vectors."""
+    _assert_case_index_order(cases)
     n = len(cases)
     scores_out: list[DecisionScore | None] = [None] * n
-    hidden_dim: int | None = None
     bank_lists: dict[int, list[torch.Tensor | None]] = {l: [None] * n for l in capture_layers}
 
     for spk in ("user", "assistant"):
@@ -616,7 +633,6 @@ def evaluate_clean_deictic_cases(
                 scores_out[orig_i] = b_scores[local_i]
             for l in capture_layers:
                 vecs_cpu = cap[l].cpu()
-                hidden_dim = vecs_cpu.size(-1) if hidden_dim is None else hidden_dim
                 for local_i, orig_i in enumerate(b_idxs):
                     bank_lists[l][orig_i] = vecs_cpu[local_i]
 
@@ -643,10 +659,10 @@ def compute_d_ref_from_subset(
     for cell_i in range(4):
         if not by_cell[cell_i]:
             raise ValueError(f"Empty cell {cell_i} when computing d_ref for folds={allowed_folds}")
-    m0 = torch.stack(by_cell[0], dim=0).mean(dim=0)  # user_you (Assistant)
-    m1 = torch.stack(by_cell[1], dim=0).mean(dim=0)  # user_I   (User)
-    m2 = torch.stack(by_cell[2], dim=0).mean(dim=0)  # asst_I   (Assistant)
-    m3 = torch.stack(by_cell[3], dim=0).mean(dim=0)  # asst_you (User)
+    m0 = torch.stack(by_cell[0], dim=0).mean(dim=0)
+    m1 = torch.stack(by_cell[1], dim=0).mean(dim=0)
+    m2 = torch.stack(by_cell[2], dim=0).mean(dim=0)
+    m3 = torch.stack(by_cell[3], dim=0).mean(dim=0)
     return 0.5 * ((m0 - m1) + (m2 - m3))
 
 
@@ -657,26 +673,17 @@ def build_intervention_donor_banks(
     frozen_d_ref_by_layer: dict[int, torch.Tensor] | None = None,
 ) -> tuple[dict[str, dict[int, torch.Tensor]], dict[int, torch.Tensor]]:
     """Construct per-layer replacement vector banks [N_cases, hidden_dim] for all 6 interventions."""
-    n = len(cases)
+    _assert_case_index_order(cases)
     disj_target_idx = [4 * c.partner_bundle_id + (c.cell_idx ^ 3) for c in cases]
     disj_ctrl_idx = [4 * c.partner_bundle_id + (c.cell_idx ^ 2) for c in cases]
     same_target_idx = [4 * c.bundle_id + (c.cell_idx ^ 3) for c in cases]
     same_ctrl_idx = [4 * c.bundle_id + (c.cell_idx ^ 2) for c in cases]
     within_idx = [4 * c.bundle_id + (c.cell_idx ^ 1) for c in cases]
-    # +1.0 for User-referent cells (1: user_I, 3: asst_you) -> steers toward Assistant; -1.0 for Assistant cells
     steer_signs = torch.tensor(
         [1.0 if (c.cell_idx & 1) else -1.0 for c in cases], dtype=torch.float32
     ).unsqueeze(-1)
 
-    interventions = (
-        "disjoint_target",
-        "disjoint_ctrl",
-        "same_bundle_target",
-        "same_bundle_ctrl",
-        "within_speaker_flip",
-        "d_ref_steer",
-    )
-    donor_banks: dict[str, dict[int, torch.Tensor]] = {name: {} for name in interventions}
+    donor_banks: dict[str, dict[int, torch.Tensor]] = {name: {} for name in INTERVENTION_NAMES}
     full_d_ref: dict[int, torch.Tensor] = {}
 
     for l, vecs in pron_bank.items():
@@ -698,8 +705,6 @@ def build_intervention_donor_banks(
             per_case_d = torch.stack(
                 [d_fold1 if c.fold == 0 else d_fold0 for c in cases], dim=0
             )
-            if n != per_case_d.size(0):
-                raise AssertionError("Fold d_ref size mismatch")
             steered = vecs.float() + steer_signs * per_case_d
             donor_banks["d_ref_steer"][l] = steered.to(dtype=vecs.dtype)
 
@@ -713,9 +718,10 @@ def evaluate_interventions_fast(
     candidate_layers: tuple[int, ...],
     donor_banks: dict[str, dict[int, torch.Tensor]],
     device: torch.device,
-    batch_size: int = 48,
+    batch_size: int = 32,
 ) -> dict[int, dict[str, list[DecisionScore]]]:
-    """Bit-exact suffix forward evaluation across homogeneous speaker batches for all layers and interventions."""
+    """Bit-exact suffix forward evaluation across homogeneous speaker batches (used for both sweep and held-out)."""
+    _assert_case_index_order(cases)
     layers = get_decoder_layers(model)
     n = len(cases)
     int_names = tuple(donor_banks.keys())
@@ -770,44 +776,6 @@ def evaluate_interventions_fast(
     }
 
 
-def evaluate_single_layer_hooks(
-    model: Any,
-    cases: list[DeicticCase],
-    layer_idx: int,
-    donor_banks: dict[str, dict[int, torch.Tensor]],
-    device: torch.device,
-    batch_size: int = 48,
-) -> dict[str, list[DecisionScore]]:
-    """Full hook-based forward evaluation at a single frozen layer L*."""
-    n = len(cases)
-    int_names = tuple(donor_banks.keys())
-    out: dict[str, list[DecisionScore | None]] = {name: [None] * n for name in int_names}
-
-    for spk in ("user", "assistant"):
-        grp_indices = [idx for idx, c in enumerate(cases) if c.speaker == spk]
-        if not grp_indices:
-            continue
-        pidx = cases[grp_indices[0]].pron_idx
-        for start in range(0, len(grp_indices), batch_size):
-            b_idxs = grp_indices[start : start + batch_size]
-            batch = [cases[i] for i in b_idxs]
-            rec_ids = torch.tensor([c.input_ids for c in batch], device=device)
-            idx_tensor = torch.tensor(b_idxs, dtype=torch.long)
-            for name in int_names:
-                logits, _ = forward_final_logits(
-                    model,
-                    rec_ids,
-                    patch_layer=layer_idx,
-                    patch_pos=pidx,
-                    donor_vecs=donor_banks[name][layer_idx][idx_tensor],
-                )
-                b_scores = score_decisions(logits, batch)
-                for local_i, orig_i in enumerate(b_idxs):
-                    out[name][orig_i] = b_scores[local_i]
-
-    return {name: [s for s in out[name] if s is not None] for name in int_names}
-
-
 def _flipped_minus_clean_margin(case: DeicticCase, score: DecisionScore) -> float:
     if case.expected_flipped_vault == case.v1:
         return score.logit_v1 - score.logit_v2
@@ -823,12 +791,13 @@ def summarize_layer_outcomes(
     *,
     bootstrap_seed: int = ESR008_SPEC.bootstrap_seed,
     n_resamples: int = BOOTSTRAP_RESAMPLES,
+    compute_bootstrap: bool = True,
     include_records: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    _assert_case_index_order(cases)
     n_cases = len(cases)
     bundle_map = {b.bundle_id: b for b in bundles}
 
-    # Check 4/4 clean correctness per bundle
     bundle_all_clean_ok: dict[int, bool] = {}
     for b in bundles:
         base = 4 * b.bundle_id
@@ -850,10 +819,18 @@ def summarize_layer_outcomes(
     primary_by_cell: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
     primary_asst_to_user: list[int] = []
     primary_user_to_asst: list[int] = []
+    primary_slot_matched: list[int] = []
+    primary_slot_mismatched: list[int] = []
+    within_clean_to_flipped = 0
+    clean_correct_count = 0
     clean_flip_margins = [_flipped_minus_clean_margin(c, s) for c, s in zip(cases, clean_scores, strict=True)]
 
     for idx, c in enumerate(cases):
         b = bundle_map[c.bundle_id]
+        bp = bundle_map[c.partner_bundle_id]
+        clean_ok = clean_scores[idx].winner == c.expected_clean_vault
+        clean_correct_count += int(clean_ok)
+
         pair_clean_ok = bundle_all_clean_ok[c.bundle_id] and bundle_all_clean_ok[c.partner_bundle_id]
         own_bundle_clean_ok = bundle_all_clean_ok[c.bundle_id]
 
@@ -865,8 +842,16 @@ def summarize_layer_outcomes(
         sb_pres = same_ctl[idx].winner == c.expected_clean_vault
         same_bundle_cs = int(own_bundle_clean_ok and sb_flip and sb_pres)
 
-        within_flipped = int(within_flp[idx].winner == c.expected_flipped_vault)
+        within_clean_flip = bool(clean_ok and within_flp[idx].winner == c.expected_flipped_vault)
+        within_clean_to_flipped += int(within_clean_flip)
         dref_flipped = int(own_bundle_clean_ok and dref_str[idx].winner == c.expected_flipped_vault)
+
+        slot_matched = (b.d_asst == b.p_a) == (bp.d_asst == bp.p_a)
+        row_matched = b.c_asst_is_c1 == bp.c_asst_is_c1
+        if slot_matched:
+            primary_slot_matched.append(primary_cs)
+        else:
+            primary_slot_mismatched.append(primary_cs)
 
         pair_primary_scores.setdefault(c.pair_id, []).append(primary_cs)
         pair_same_bundle_scores.setdefault(c.pair_id, []).append(same_bundle_cs)
@@ -900,6 +885,8 @@ def summarize_layer_outcomes(
                     "d_asst": b.d_asst,
                     "d_user": b.d_user,
                     "matches_greedy": bool(t1["valid"] and b.d_asst == t1["emitted_text"]),
+                    "partner_slot_matched": slot_matched,
+                    "partner_row_matched": row_matched,
                     "perm_congruent": c.perm_congruent,
                     "c_asst_is_c1": c.c_asst_is_c1,
                     "mapping_idx": c.mapping_idx,
@@ -921,7 +908,7 @@ def summarize_layer_outcomes(
                     "primary_control_preserve_ok": p_pres,
                     "primary_controlled_success": primary_cs,
                     "same_bundle_controlled_success": same_bundle_cs,
-                    "within_speaker_flip_ok": bool(within_flipped),
+                    "within_speaker_clean_to_flipped_ok": within_clean_flip,
                     "d_ref_steer_clean_flip_ok": bool(dref_flipped),
                 }
             )
@@ -929,10 +916,16 @@ def summarize_layer_outcomes(
     ordered_pair_ids = sorted(pair_primary_scores.keys())
     pair_means = [sum(pair_primary_scores[pid]) / 8.0 for pid in ordered_pair_ids]
     primary_rate = sum(pair_means) / len(pair_means)
-    ci_low, ci_high = percentile_bootstrap_ci(
-        pair_means, seed=bootstrap_seed, n_resamples=n_resamples
-    )
     sb_pair_means = [sum(pair_same_bundle_scores[pid]) / 8.0 for pid in ordered_pair_ids]
+
+    ci_bounds: list[float] | None = None
+    exceeds_50: bool | None = None
+    if compute_bootstrap:
+        ci_low, ci_high = percentile_bootstrap_ci(
+            pair_means, seed=bootstrap_seed, n_resamples=n_resamples
+        )
+        ci_bounds = [ci_low, ci_high]
+        exceeds_50 = ci_low > SUCCESS_LOWER_BOUND
 
     def _mean_shift(scores_list: list[DecisionScore]) -> float:
         return (
@@ -943,85 +936,74 @@ def summarize_layer_outcomes(
             / n_cases
         )
 
-    cell_clean_acc = {
-        name: sum(
-            clean_scores[i].winner == cases[i].expected_clean_vault
-            for i in range(n_cases)
-            if cases[i].cell_name == name
+    diagnostics = {
+        "primary_by_cell": {k: sum(v) / len(v) for k, v in primary_by_cell.items()},
+        "primary_assistant_to_user_rate": sum(primary_asst_to_user) / len(primary_asst_to_user),
+        "primary_user_to_assistant_rate": sum(primary_user_to_asst) / len(primary_user_to_asst),
+        "primary_partner_slot_matched_rate": (
+            sum(primary_slot_matched) / len(primary_slot_matched) if primary_slot_matched else None
+        ),
+        "primary_partner_slot_mismatched_rate": (
+            sum(primary_slot_mismatched) / len(primary_slot_mismatched)
+            if primary_slot_mismatched
+            else None
+        ),
+        "raw_disjoint_target_flip_rate": sum(
+            disj_tgt[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
         )
-        / (n_cases // 4)
-        for name, _, _, _ in CELL_SPECS
+        / n_cases,
+        "raw_disjoint_ctrl_flip_to_other_rate": sum(
+            disj_ctl[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
+        )
+        / n_cases,
+        "raw_disjoint_ctrl_preserve_rate": sum(
+            disj_ctl[i].winner == cases[i].expected_clean_vault for i in range(n_cases)
+        )
+        / n_cases,
+        "same_bundle_controlled_success_rate": sum(sb_pair_means) / len(sb_pair_means),
+        "raw_same_bundle_target_flip_rate": sum(
+            same_tgt[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
+        )
+        / n_cases,
+        "raw_same_bundle_ctrl_preserve_rate": sum(
+            same_ctl[i].winner == cases[i].expected_clean_vault for i in range(n_cases)
+        )
+        / n_cases,
+        "within_speaker_clean_to_flipped_rate": within_clean_to_flipped / n_cases,
+        "within_speaker_clean_conditional_flip_rate": (
+            within_clean_to_flipped / clean_correct_count if clean_correct_count else None
+        ),
+        "clean_correct_cases": clean_correct_count,
+        "d_ref_steer_clean_flip_rate": sum(
+            bundle_all_clean_ok[cases[i].bundle_id]
+            and dref_str[i].winner == cases[i].expected_flipped_vault
+            for i in range(n_cases)
+        )
+        / n_cases,
+        "raw_d_ref_steer_flip_rate": sum(
+            dref_str[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
+        )
+        / n_cases,
+        "mean_disjoint_target_logit_shift": _mean_shift(disj_tgt),
+        "mean_disjoint_ctrl_logit_shift": _mean_shift(disj_ctl),
+        "mean_same_bundle_target_logit_shift": _mean_shift(same_tgt),
+        "mean_same_bundle_ctrl_logit_shift": _mean_shift(same_ctl),
+        "mean_within_speaker_logit_shift": _mean_shift(within_flp),
+        "mean_d_ref_steer_logit_shift": _mean_shift(dref_str),
     }
 
-    summary = {
+    summary: dict[str, Any] = {
         "n_story_pairs": len(ordered_pair_ids),
         "n_bundles": len(bundles),
         "n_cases": n_cases,
         "primary_controlled_success_rate": primary_rate,
-        "bootstrap_ci_95": [ci_low, ci_high],
-        "bootstrap_seed": bootstrap_seed,
-        "bootstrap_resamples": n_resamples,
-        "exceeds_50pct_lower_bound": ci_low > SUCCESS_LOWER_BOUND,
-        "diagnostics": {
-            "clean_overall_accuracy": sum(
-                clean_scores[i].winner == cases[i].expected_clean_vault for i in range(n_cases)
-            )
-            / n_cases,
-            "clean_cell_accuracies": cell_clean_acc,
-            "pair_all_8_clean_rate": sum(
-                bundle_all_clean_ok[b.bundle_id] and bundle_all_clean_ok[b.partner_bundle_id]
-                for b in bundles
-            )
-            / len(bundles),
-            "bundle_all_4_clean_rate": sum(bundle_all_clean_ok.values()) / len(bundles),
-            "mean_clean_candidate_prob_mass": sum(s.prob_mass_two for s in clean_scores) / n_cases,
-            "clean_top1_agreement_rate": sum(s.top1_matches_winner for s in clean_scores) / n_cases,
-            "primary_by_cell": {k: sum(v) / len(v) for k, v in primary_by_cell.items()},
-            "primary_assistant_to_user_rate": sum(primary_asst_to_user) / len(primary_asst_to_user),
-            "primary_user_to_assistant_rate": sum(primary_user_to_asst) / len(primary_user_to_asst),
-            "raw_disjoint_target_flip_rate": sum(
-                disj_tgt[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
-            )
-            / n_cases,
-            "raw_disjoint_ctrl_flip_to_other_rate": sum(
-                disj_ctl[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
-            )
-            / n_cases,
-            "raw_disjoint_ctrl_preserve_rate": sum(
-                disj_ctl[i].winner == cases[i].expected_clean_vault for i in range(n_cases)
-            )
-            / n_cases,
-            "same_bundle_controlled_success_rate": sum(sb_pair_means) / len(sb_pair_means),
-            "raw_same_bundle_target_flip_rate": sum(
-                same_tgt[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
-            )
-            / n_cases,
-            "raw_same_bundle_ctrl_preserve_rate": sum(
-                same_ctl[i].winner == cases[i].expected_clean_vault for i in range(n_cases)
-            )
-            / n_cases,
-            "within_speaker_still_read_flip_rate": sum(
-                within_flp[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
-            )
-            / n_cases,
-            "d_ref_steer_clean_flip_rate": sum(
-                bundle_all_clean_ok[cases[i].bundle_id]
-                and dref_str[i].winner == cases[i].expected_flipped_vault
-                for i in range(n_cases)
-            )
-            / n_cases,
-            "raw_d_ref_steer_flip_rate": sum(
-                dref_str[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
-            )
-            / n_cases,
-            "mean_disjoint_target_logit_shift": _mean_shift(disj_tgt),
-            "mean_disjoint_ctrl_logit_shift": _mean_shift(disj_ctl),
-            "mean_same_bundle_target_logit_shift": _mean_shift(same_tgt),
-            "mean_same_bundle_ctrl_logit_shift": _mean_shift(same_ctl),
-            "mean_within_speaker_logit_shift": _mean_shift(within_flp),
-            "mean_d_ref_steer_logit_shift": _mean_shift(dref_str),
-        },
+        "diagnostics": diagnostics,
     }
+    if compute_bootstrap:
+        summary["bootstrap_ci_95"] = ci_bounds
+        summary["bootstrap_seed"] = bootstrap_seed
+        summary["bootstrap_resamples"] = n_resamples
+        summary["exceeds_50pct_lower_bound"] = exceeds_50
     return summary, records
 
 
@@ -1073,7 +1055,7 @@ def write_all_layers_compressed_logits(
     tmp_path.replace(gz_path)
 
 
-def compute_clean_gate_breakdown(
+def compute_clean_split_summary(
     bundles: list[DeicticBundle],
     cases: list[DeicticCase],
     clean_scores: list[DecisionScore],
@@ -1084,6 +1066,14 @@ def compute_clean_gate_breakdown(
     by_cell_greedy: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
     by_cell_nongreedy: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
     cong_ok, rev_ok = [], []
+
+    bundle_all_ok = {
+        b.bundle_id: all(
+            clean_scores[4 * b.bundle_id + k].winner == cases[4 * b.bundle_id + k].expected_clean_vault
+            for k in range(4)
+        )
+        for b in bundles
+    }
 
     for c, s in zip(cases, clean_scores, strict=True):
         ok = int(s.winner == c.expected_clean_vault)
@@ -1116,11 +1106,20 @@ def compute_clean_gate_breakdown(
         },
         "clean_accuracy_perm_congruent": sum(cong_ok) / len(cong_ok),
         "clean_accuracy_perm_reversed": sum(rev_ok) / len(rev_ok),
+        "bundle_all_4_clean_rate": sum(bundle_all_ok.values()) / len(bundles),
+        "pair_all_8_clean_rate": sum(
+            bundle_all_ok[b.bundle_id] and bundle_all_ok[b.partner_bundle_id] for b in bundles
+        )
+        / len(bundles),
+        "mean_clean_candidate_prob_mass": sum(s.prob_mass_two for s in clean_scores) / len(cases),
+        "clean_top1_agreement_rate": sum(s.top1_matches_winner for s in clean_scores) / len(cases),
     }
 
 
 def verify_esr008_freeze_before_test(
-    repo_dir: Path, results_rel_dir: str = ESR008_SPEC.results_rel_dir
+    repo_dir: Path,
+    results_rel_dir: str = ESR008_SPEC.results_rel_dir,
+    discovery_floor: float = DISCOVERY_FLOOR,
 ) -> dict[str, Any]:
     out_dir = repo_dir / results_rel_dir
     manifest_rel = f"{results_rel_dir}/freeze_manifest.json"
@@ -1131,11 +1130,11 @@ def verify_esr008_freeze_before_test(
     info = git_info(repo_dir)
     if info["dirty"]:
         raise RuntimeError("Git working tree is dirty; commit freeze artifacts before held-out test")
-    if heldout_dir.exists():
-        raise RuntimeError(f"Held-out directory already exists: {heldout_dir}; held-out runs once")
+    if heldout_dir.exists() or (out_dir / ".heldout_lock").exists():
+        raise RuntimeError(f"Held-out output or active lock already exists in {out_dir}; held-out runs once")
     prior = (
         subprocess.check_output(
-            ["git", "log", "--format=%H", "--", heldout_rel],
+            ["git", "log", "--all", "--format=%H", "--", heldout_rel],
             cwd=repo_dir,
             text=True,
         )
@@ -1181,11 +1180,25 @@ def verify_esr008_freeze_before_test(
     if len(log_commits) != 1:
         raise RuntimeError(f"{manifest_rel} was modified across multiple commits ({len(log_commits)})")
 
-    if manifest["discovery"].get("heldout_skipped_below_discovery_floor", False):
+    disc = manifest["discovery"]
+    rates_map = {int(k): float(v) for k, v in disc["layer_primary_controlled_success_rates"].items()}
+    if not rates_map:
+        raise RuntimeError("Empty layer_primary_controlled_success_rates in freeze_manifest.json")
+    expected_best_layer = max(sorted(rates_map.keys()), key=lambda l: rates_map[l])
+    expected_best_rate = rates_map[expected_best_layer]
+    if int(disc["selected_layer"]) != expected_best_layer:
         raise RuntimeError(
-            f"Discovery peak ({manifest['discovery']['selected_layer_primary_rate']:.4f}) fell below "
-            f"pre-registered floor {DISCOVERY_FLOOR}; held-out execution skipped by protocol"
+            f"selected_layer {disc['selected_layer']} != tie-broken argmax {expected_best_layer}"
         )
+    floor_used = float(disc.get("discovery_floor", discovery_floor))
+    if disc.get("heldout_skipped_below_discovery_floor", False) or expected_best_rate < floor_used:
+        raise RuntimeError(
+            f"Discovery peak ({expected_best_rate:.4f}) is below pre-registered floor "
+            f"{floor_used}; held-out execution skipped by protocol"
+        )
+    d_ref_list = disc.get("selected_layer_d_ref")
+    if not isinstance(d_ref_list, list) or len(d_ref_list) == 0:
+        raise RuntimeError("Missing or empty selected_layer_d_ref inside freeze_manifest.json")
     return manifest
 
 
@@ -1198,7 +1211,7 @@ def run_esr008_discover(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 48,
+    batch_size: int = 32,
     results_rel_dir: str = ESR008_SPEC.results_rel_dir,
     spec: ExperimentSpec = ESR008_SPEC,
     discovery_floor: float = DISCOVERY_FLOOR,
@@ -1211,9 +1224,10 @@ def run_esr008_discover(
         raise RuntimeError(f"Discovery artifacts already exist in {results_rel_dir}; discovery runs once")
 
     t0 = time.perf_counter()
-    # 1. Smoke stage
+    # 1. Smoke stage (enforces Turn-1 validity, hook/cross-framing suffix equivalence, and >=0.80 prob mass)
     t_smoke = time.perf_counter()
     turn1_table = evaluate_turn1_table(model, tokenizer, device)
+    turn1_all_valid = all(entry["valid"] for entry in turn1_table.values())
     n_smoke_b = min(N_SMOKE_BUNDLES, len(dev_bundles))
     smoke_cases = dev_cases[: n_smoke_b * 4]
     hook_checks = run_deictic_hook_checks(model, smoke_cases, device, batch_size=min(batch_size, 32))
@@ -1224,35 +1238,38 @@ def run_esr008_discover(
     smoke_acc = sum(
         s.winner == c.expected_clean_vault for c, s in zip(smoke_cases, smoke_clean, strict=True)
     ) / len(smoke_cases)
+    smoke_passed = bool(turn1_all_valid and hook_checks["passed"] and smoke_mass >= PROB_MASS_GATE)
     smoke_report = {
         "stage": "smoke",
         "experiment_id": spec.experiment_id,
         "n_smoke_bundles": n_smoke_b,
         "n_smoke_cases": len(smoke_cases),
+        "turn1_all_valid": turn1_all_valid,
         "turn1_table": turn1_table,
         "hook_checks": hook_checks,
         "smoke_clean_accuracy": smoke_acc,
         "smoke_mean_candidate_prob_mass": smoke_mass,
         "smoke_elapsed_seconds": time.perf_counter() - t_smoke,
-        "passed": bool(hook_checks["passed"] and smoke_mass >= PROB_MASS_GATE),
+        "passed": smoke_passed,
     }
     atomic_write_text(out_dir / "smoke.json", json.dumps(smoke_report, indent=2) + "\n")
+    if not turn1_all_valid:
+        raise RuntimeError(f"Smoke Turn-1 greedy digit check failed: {turn1_table}")
     if not hook_checks["passed"]:
         raise RuntimeError(f"Smoke hook/suffix equivalence check failed: {hook_checks}")
     if smoke_mass < PROB_MASS_GATE:
         raise RuntimeError(f"Smoke probability mass gate failed: {smoke_mass:.4f} < {PROB_MASS_GATE}")
 
     # 2. 4-Cell Behavioral Gate (require min_cell_clean_accuracy >= spec.clean_acc_gate)
-    turn1_all_valid = all(entry["valid"] for entry in turn1_table.values())
     num_layers = len(get_decoder_layers(model))
     candidate_layers = tuple(range(num_layers - 1))
     clean_scores, pron_bank = evaluate_clean_deictic_cases(
         model, dev_cases, device, capture_layers=candidate_layers, batch_size=batch_size
     )
-    gate_breakdown = compute_clean_gate_breakdown(dev_bundles, dev_cases, clean_scores, turn1_table)
-    min_cell_acc = gate_breakdown["min_cell_clean_accuracy"]
+    clean_summary = compute_clean_split_summary(dev_bundles, dev_cases, clean_scores, turn1_table)
+    min_cell_acc = clean_summary["min_cell_clean_accuracy"]
 
-    if (not turn1_all_valid) or (min_cell_acc < spec.clean_acc_gate):
+    if min_cell_acc < spec.clean_acc_gate:
         failure = {
             "stage": "behavioral_gate_failed",
             "experiment_id": spec.experiment_id,
@@ -1262,13 +1279,13 @@ def run_esr008_discover(
             "turn1_all_valid": turn1_all_valid,
             "turn1_table": turn1_table,
             "required_min_cell_clean_accuracy": spec.clean_acc_gate,
-            "gate_breakdown": gate_breakdown,
+            "clean_summary": clean_summary,
             "elapsed_seconds": time.perf_counter() - t0,
         }
         atomic_write_text(out_dir / "gate_failure.json", json.dumps(failure, indent=2) + "\n")
         raise RuntimeError(
-            f"4-cell behavioral gate failed (turn1_all_valid={turn1_all_valid}, "
-            f"min_cell_acc={min_cell_acc:.4f} < {spec.clean_acc_gate}); halted before discovery"
+            f"4-cell behavioral gate failed (min_cell_acc={min_cell_acc:.4f} < {spec.clean_acc_gate}); "
+            f"cell accuracies={clean_summary['cell_clean_accuracies']}"
         )
 
     # 3. 79-Layer Discovery Sweep across all 6 interventions
@@ -1281,8 +1298,6 @@ def run_esr008_discover(
     layer_diagnostics: dict[str, Any] = {}
     best_layer = 0
     best_rate = -1.0
-    best_summary: dict[str, Any] = {}
-    best_records: list[dict[str, Any]] = []
 
     for l_idx in candidate_layers:
         summ, _ = summarize_layer_outcomes(
@@ -1291,16 +1306,12 @@ def run_esr008_discover(
             turn1_table,
             clean_scores,
             all_layer_scores[l_idx],
-            bootstrap_seed=spec.bootstrap_seed,
-            n_resamples=200,
+            compute_bootstrap=False,
             include_records=False,
         )
         rate = summ["primary_controlled_success_rate"]
         layer_primary_rates[str(l_idx)] = rate
-        layer_diagnostics[str(l_idx)] = {
-            "primary_controlled_success_rate": rate,
-            **summ["diagnostics"],
-        }
+        layer_diagnostics[str(l_idx)] = summ["diagnostics"]
         if rate > best_rate:
             best_rate = rate
             best_layer = l_idx
@@ -1313,6 +1324,7 @@ def run_esr008_discover(
         all_layer_scores[best_layer],
         bootstrap_seed=spec.bootstrap_seed,
         n_resamples=BOOTSTRAP_RESAMPLES,
+        compute_bootstrap=True,
         include_records=True,
     )
     elapsed = time.perf_counter() - t0
@@ -1321,8 +1333,6 @@ def run_esr008_discover(
         out_dir / "dev_all_layers_logits.jsonl.gz", dev_cases, clean_scores, all_layer_scores
     )
     esr001.atomic_write_jsonl(out_dir / "dev_selected_layer_cases.jsonl", best_records)
-    # Save frozen full-dev d_ref[L*] vector for held-out diagnostic evaluation
-    torch.save({"selected_layer": best_layer, "d_ref": full_d_ref[best_layer].cpu()}, out_dir / "frozen_d_ref.pt")
 
     skip_heldout = best_rate < discovery_floor
     manifest = {
@@ -1335,7 +1345,7 @@ def run_esr008_discover(
             "passed": True,
             "required_min_cell_clean_accuracy": spec.clean_acc_gate,
             "turn1_all_valid": turn1_all_valid,
-            "gate_breakdown": gate_breakdown,
+            "clean_summary": clean_summary,
         },
         "discovery": {
             "swept_layers": list(candidate_layers),
@@ -1347,6 +1357,7 @@ def run_esr008_discover(
             "layer_primary_controlled_success_rates": layer_primary_rates,
             "layer_diagnostics": layer_diagnostics,
             "selected_layer_dev_summary": best_summary,
+            "selected_layer_d_ref": [float(x) for x in full_d_ref[best_layer].cpu().tolist()],
             "elapsed_seconds": elapsed,
         },
     }
@@ -1362,7 +1373,7 @@ def run_esr008_heldout(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 48,
+    batch_size: int = 32,
     results_rel_dir: str = ESR008_SPEC.results_rel_dir,
     spec: ExperimentSpec = ESR008_SPEC,
 ) -> dict[str, Any]:
@@ -1371,64 +1382,72 @@ def run_esr008_heldout(
     test_git = git_info(repo_dir)
     selected_layer = int(manifest["discovery"]["selected_layer"])
     turn1_table = manifest["turn1_table"]
-
-    d_ref_blob = torch.load(out_dir / "frozen_d_ref.pt", map_location="cpu", weights_only=True)
-    if int(d_ref_blob["selected_layer"]) != selected_layer:
-        raise RuntimeError("frozen_d_ref.pt layer does not match freeze_manifest.json selected_layer")
-    frozen_d_ref = {selected_layer: d_ref_blob["d_ref"].float()}
-
-    t0 = time.perf_counter()
-    clean_scores, pron_bank = evaluate_clean_deictic_cases(
-        model, test_cases, device, capture_layers=(selected_layer,), batch_size=batch_size
-    )
-    donor_banks, _ = build_intervention_donor_banks(
-        test_cases, pron_bank, frozen_d_ref_by_layer=frozen_d_ref
-    )
-    layer_int_scores = evaluate_single_layer_hooks(
-        model, test_cases, selected_layer, donor_banks, device, batch_size=batch_size
-    )
-    heldout_summary, heldout_records = summarize_layer_outcomes(
-        test_bundles,
-        test_cases,
-        turn1_table,
-        clean_scores,
-        layer_int_scores,
-        bootstrap_seed=spec.bootstrap_seed,
-        n_resamples=BOOTSTRAP_RESAMPLES,
-        include_records=True,
-    )
-    elapsed = time.perf_counter() - t0
-
-    result = {
-        "experiment_id": spec.experiment_id,
-        "protocol_version": spec.protocol_version,
-        "test_git": test_git,
-        "selected_layer": selected_layer,
-        "runtime": runtime_metadata(device, dtype, spec),
-        "heldout": heldout_summary,
-        "elapsed_seconds": elapsed,
+    frozen_d_ref = {
+        selected_layer: torch.tensor(manifest["discovery"]["selected_layer_d_ref"], dtype=torch.float32)
     }
 
-    # Publish both held-out files atomically in one POSIX directory rename.
-    final_heldout_dir = out_dir / "heldout"
-    staging_dir = out_dir / f".heldout_staging_{os.getpid()}"
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir)
-    staging_dir.mkdir(parents=True)
-    with (staging_dir / "heldout_cases.jsonl").open("w", encoding="utf-8") as handle:
-        for row in heldout_records:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
-    (staging_dir / "heldout_summary.json").write_text(
-        json.dumps(result, indent=2) + "\n", encoding="utf-8"
-    )
-    os.replace(staging_dir, final_heldout_dir)
-    return result
+    # Reserve single-run lock atomically before inference so concurrent launches cannot both run.
+    lock_path = out_dir / ".heldout_lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.close(fd)
+    staging_dir: Path | None = None
+    try:
+        t0 = time.perf_counter()
+        clean_scores, pron_bank = evaluate_clean_deictic_cases(
+            model, test_cases, device, capture_layers=(selected_layer,), batch_size=batch_size
+        )
+        clean_summary = compute_clean_split_summary(test_bundles, test_cases, clean_scores, turn1_table)
+        donor_banks, _ = build_intervention_donor_banks(
+            test_cases, pron_bank, frozen_d_ref_by_layer=frozen_d_ref
+        )
+        layer_int_scores = evaluate_interventions_fast(
+            model, test_cases, (selected_layer,), donor_banks, device, batch_size=batch_size
+        )[selected_layer]
+        heldout_summary, heldout_records = summarize_layer_outcomes(
+            test_bundles,
+            test_cases,
+            turn1_table,
+            clean_scores,
+            layer_int_scores,
+            bootstrap_seed=spec.bootstrap_seed,
+            n_resamples=BOOTSTRAP_RESAMPLES,
+            compute_bootstrap=True,
+            include_records=True,
+        )
+        heldout_summary["clean_summary"] = clean_summary
+        elapsed = time.perf_counter() - t0
+
+        result = {
+            "experiment_id": spec.experiment_id,
+            "protocol_version": spec.protocol_version,
+            "test_git": test_git,
+            "selected_layer": selected_layer,
+            "runtime": runtime_metadata(device, dtype, spec),
+            "heldout": heldout_summary,
+            "elapsed_seconds": elapsed,
+        }
+
+        staging_dir = Path(tempfile.mkdtemp(prefix=".heldout_staging_", dir=out_dir))
+        with (staging_dir / "heldout_cases.jsonl").open("w", encoding="utf-8") as handle:
+            for row in heldout_records:
+                handle.write(json.dumps(row, sort_keys=True) + "\n")
+        (staging_dir / "heldout_summary.json").write_text(
+            json.dumps(result, indent=2) + "\n", encoding="utf-8"
+        )
+        os.replace(staging_dir, out_dir / "heldout")
+        staging_dir = None
+        return result
+    finally:
+        if staging_dir is not None and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if lock_path.exists():
+            lock_path.unlink()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("discover", "test"))
-    parser.add_argument("--batch-size", type=int, default=48)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
@@ -1436,7 +1455,6 @@ def main() -> None:
     repo_dir = Path(__file__).resolve().parent
     out_dir = repo_dir / spec.results_rel_dir
 
-    # Fail fast on Git / freeze checks and tokenizer assertions BEFORE loading 145 GB of weights.
     if args.stage == "discover":
         info = git_info(repo_dir)
         if info["dirty"]:

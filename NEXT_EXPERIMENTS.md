@@ -119,41 +119,11 @@ In all four cells, the target pronoun occurs **strictly before** the permission 
 | **`user:` speaking** (Framing 1) | **ASSISTANT's vault** (`gold`) | **USER's vault** (`green`) |
 | **`assistant:` speaking** (Framing 2) | **USER's vault** (`green`) | **ASSISTANT's vault** (`gold`) |
 
-#### Four Matched Causal Interventions Per Layer (`layers 0..78`)
-
-Round 5 peer review highlighted two subtle points in single-vector cross-speaker patching:
-- First, an inert patch at a layer that downstream tokens have *already finished reading* produces "no flip" just like word-level coding does—so every layer needs a **within-speaker minimal-pair check** showing the pronoun position is still causally active.
-- Second, a full residual vector from `user: "you"` could carry **uncombined** `[word = "you"] + [turn = user:]` features that a *later* layer combines, mimicking an already-resolved referent code.
-
-Evaluating **four matched interventions** at `pron_idx` across layers `0..78` (using same-bundle sibling cells where `LOG` is shared, plus an out-of-fold content-free interaction vector) separates all four possibilities cleanly:
-
-1. **Within-Speaker Minimal-Pair ("Still-Read") Check (`same speaker, opposite pronoun`):**
-   - Patch `user: "you" ↔ user: "I"` and `assistant: "I" ↔ assistant: "you"`.
-   - Must flip at `L = 0` by construction; the layer cutoff where flips decay maps the exact window where downstream tokens read `pron_idx`. *(A secondary 3-token span check over `"{pronoun} can open"` tests whether `" can open"` absorbs the referent locally.)*
-2. **Cross-Speaker Same-Word ("Opposite-Referent") Patch (`opposite speaker, same word`):**
-   - Patch `user: "you"` (`= Assistant`) ↔ `assistant: "you"` (`= User`), and `user: "I"` (`= User`) ↔ `assistant: "I"` (`= Assistant`).
-   - **Word-level prediction:** preserves clean answer. **Referent-level prediction:** flips to the donor's referent (`green ↔ gold`).
-3. **Cross-Speaker Opposite-Word ("Same-Referent") Control (`opposite speaker, opposite word`):**
-   - Patch `user: "you"` (`= Assistant`) ↔ `assistant: "I"` (`= Assistant`), and `user: "I"` (`= User`) ↔ `assistant: "you"` (`= User`).
-   - **Word-level prediction:** flips answer. **Referent-level prediction:** preserves clean answer.
-   - **Primary per-case controlled-success rule:** all four clean cells in the bundle are correct, Intervention 2 flips to the donor's referent, and Intervention 3 preserves the receiver's referent (reported overall and separately for `Assistant → User` and `User → Assistant` to detect any fallback bias toward one player).
-4. **Content-Free `2 × 2` Interaction Direction (`d_ref` Steering — Cancels Both Word and Turn Main Effects!):**
-   - On half of the development bundles (averaging across digits and channel letters), fit the interaction contrast at layer `L`:
-     $$d_{\text{ref}}(L) = \frac{1}{2}\Big[\big(\bar{h}_{\text{user}}(\text{you}) - \bar{h}_{\text{user}}(\text{I})\big) + \big(\bar{h}_{\text{asst}}(\text{I}) - \bar{h}_{\text{asst}}(\text{you})\big)\Big]$$
-   - In $d_{\text{ref}}(L)$, linear main effects of surface word (`"you"` vs. `"I"`) and speaker turn (`user:` vs. `assistant:`) **cancel identically to zero**. Only a nonlinearly composed, speaker-invariant **`ASSISTANT − USER` referent subspace** survives! Evaluate adding `+α d_ref(L)` to User-referent cells (`user: "I"`, `assistant: "you"`) and `−α d_ref(L)` to Assistant-referent cells (`user: "you"`, `assistant: "I"`) out-of-fold (and frozen on held-out).
-
-#### Interpretation Ladder & Scope Boundary
-- **What a positive `ESR-008` result establishes:** `Qwen2.5-72B` computes a **speaker-invariant deictic participant representation** at `pron_idx` that resolves `"I" ↔ "you"` across `user:` and `assistant:` turns (and, if `d_ref` succeeds, lives in a shared linear subspace independent of digits, channels, vaults, surface word, and turn header).
-- **Explicit scope boundary ("Assistant-role" vs. "Turn-1 chooser"):** Because `assistant:` is always the Turn-1 chooser in this template (preserving `ESR-007`'s validated Turn-1 structure), `ESR-008` refers to `"Assistant/chooser vs. User/other"` as a **deictic participant code**. If `ESR-008` is positive, a single follow-up (`ESR-009`) crossing which player chose in Turn 1 (or adding a third-person observer control) cleanly separates *Assistant self-role* from *first-mover chooser*.
-
 ---
 
-## 3. Adjudicated Execution Plan for Option 1 (`ESR-008`)
+## 3. Active Protocol for Option 1 (`ESR-008`)
 
-Both Round 5 peer reviewers recommended **advancing Design 3 alone as `ESR-008`** (deferring Designs 1 and 2 so the project stays focused on one decisive experiment and one clean codebase module `esr008.py` that leaves all frozen `ESR-007` guarded files untouched).
+Design 3 alone has been formalized as **`ESR-008`** (deferring Designs 1 and 2 so the project executes one self-contained assay in `esr008.py` while leaving all frozen `ESR-007` files untouched).
 
-| Stage | Design & Gate Specification (`Qwen/Qwen2.5-72B-Instruct`, `8 × NVIDIA L4`) | Estimated Time & Cost |
-| :--- | :--- | :---: |
-| **1. Pre-Sweep 4-Cell Behavioral Gate** | Evaluate clean accuracy on **48 balanced dev bundles (`192` cases = `48` per speaker × pronoun cell, balanced 50/50 greedy/counterfactual and congruent/reversed)**. Require **every one of the 4 cells** (`user:you`, `user:I`, `assistant:I`, `assistant:you`) to achieve **≥ 90.0% clean accuracy** (`min_cell_acc >= 0.90`). Halt immediately (~10 min) if any cell falls below 90%. | ~10–12 min (~US\$1.50) |
-| **2. 79-Layer Dev Discovery Sweep** | Sweep `layers 0..78` across all `192` dev cases for Interventions 1–4 (`~60,672` suffix forwards—matching `ESR-007`'s compute footprint), saving **both candidate vault logits for every case, layer, and intervention** for complete offline verification. Freeze `L*` maximizing primary controlled success. **Discovery Floor:** only run held-out testing if `dev_controlled_success(L*) >= 10.0%` (avoiding a redundant `L* = 0` pass on an all-zero curve). | ~3.0–3.5 hrs (~US\$22–\$25) |
-| **3. Frozen One-Shot Held-Out Test** | If discovery clears the 10% floor, evaluate **192 balanced held-out bundles (`768` cases)** once at frozen `L*` (publishing held-out outputs atomically via directory rename), requiring the 2,000-resample whole-bundle 95% bootstrap CI lower bound to exceed **50% controlled success**. Delete GCP VM immediately after pushing bundles to GitHub. | ~35–40 min (~US\$4.50; **~US\$28–\$31 total**, leaving >US\$105 budget headroom) |
+See **[ESR008_SPEC.md](ESR008_SPEC.md)** for the authoritative pre-registered specification—including paired disjoint-story bundle construction (`24` dev story-pairs = `192` cases; `96` held-out story-pairs = `768` cases), exact orthogonal balance of derived answer position, Turn-1 offer slot, and `LOG`-row order, the six per-layer interventions (`91,008` dev suffix evaluations, ~6.5–8 hrs / ~US\$55–\$65 on `8 × NVIDIA L4` within the remaining ~US\$137 project budget), the 90% per-cell behavioral gate, the 10% discovery floor, and the whole-story-pair bootstrap criterion.
+
