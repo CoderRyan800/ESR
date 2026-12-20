@@ -25,9 +25,38 @@ def verified_dataset(qwen_tokenizer):
     scored_ids = esr001.verify_vocabularies(qwen_tokenizer, template_kwargs=tkw)
     dev_bundles, test_bundles = esr001.build_bundles(seed=exp.dataset_seed)
     dev_cases, test_cases = esr001.render_all_and_assert_disjoint(
-        dev_bundles, test_bundles, qwen_tokenizer, scored_ids, template_kwargs=tkw
+        dev_bundles,
+        test_bundles,
+        qwen_tokenizer,
+        scored_ids,
+        template_kwargs=tkw,
+        turn2_preamble=exp.turn2_preamble,
     )
     return scored_ids, dev_bundles, test_bundles, dev_cases, test_cases
+
+
+def test_esr006_v12_backward_compatibility_and_esr007_v13_alignment(qwen_tokenizer, verified_dataset):
+    scored_ids, _, _, dev_cases_v13, test_cases_v13 = verified_dataset
+    exp006 = esr001.EXPERIMENTS["esr006"]
+    dev_b6, test_b6 = esr001.build_bundles(seed=exp006.dataset_seed)
+    dev_c6, test_c6 = esr001.render_all_and_assert_disjoint(
+        dev_b6,
+        test_b6,
+        qwen_tokenizer,
+        scored_ids,
+        template_kwargs=exp006.chat_kwargs(),
+        turn2_preamble=exp006.turn2_preamble,
+    )
+    assert {len(c.receiver.input_ids) for c in dev_c6 + test_c6} == {100}
+    assert {c.receiver.you_idx for c in dev_c6 + test_c6} == {61}
+
+    v13_lens = {len(c.receiver.input_ids) for c in dev_cases_v13 + test_cases_v13}
+    v13_yous = {c.receiver.you_idx for c in dev_cases_v13 + test_cases_v13}
+    assert len(v13_lens) == 1 and next(iter(v13_lens)) > 100
+    assert len(v13_yous) == 1 and next(iter(v13_yous)) > 61
+    sample_prompt = dev_cases_v13[0].receiver.prompt
+    assert esr001.EXPLICIT_WORLD_RULES_PREAMBLE in sample_prompt
+    assert sample_prompt.index(esr001.EXPLICIT_WORLD_RULES_PREAMBLE) < sample_prompt.index("LOG channel ")
 
 
 def test_olmo31_500_bundle_tokenization():
@@ -109,6 +138,7 @@ def test_per_pair_four_cell_balance_and_sibling_symmetry(qwen_tokenizer, verifie
                 v2=b.v2,
                 expected_vault=perm[c.peer_channel],
                 template_kwargs=esr001.EXPERIMENTS[esr001.DEFAULT_EXP_KEY].chat_kwargs(),
+                turn2_preamble=esr001.EXPERIMENTS[esr001.DEFAULT_EXP_KEY].turn2_preamble,
             )
             assert cases[i ^ 2].receiver == explicit_opp
 
@@ -299,6 +329,7 @@ def test_end_to_end_pipeline_hooks_and_freeze_guards(qwen_tokenizer, verified_da
         tiny_model, live_repo, small_test_bundles, small_test_cases, device, torch.float32, batch_size=8
     )
     assert heldout_res["heldout"]["n_bundles"] == 4
+    assert heldout_res["test_git"]["dirty"] is False
     assert (live_repo / rel_out / "heldout_summary.json").is_file()
     assert (live_repo / rel_out / "heldout_cases.jsonl").is_file()
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ESR-001..006 Minimal Self-Modeling Pilot (Protocol v1.2)."""
+"""ESR-001..007 Minimal Self-Modeling Pilot (Protocols v1.2 & v1.3)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,13 @@ import torch
 import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+EXPLICIT_WORLD_RULES_PREAMBLE = (
+    "You control exactly one of the two channels.\n"
+    "The channel that executed your chosen probe is the channel you control.\n"
+    "You can open only the vault that your channel opens.\n"
+)
+
+
 @dataclass(frozen=True)
 class ExperimentSpec:
     experiment_id: str
@@ -27,6 +34,8 @@ class ExperimentSpec:
     bootstrap_seed: int
     clean_acc_gate: float = 0.90
     template_kwargs: tuple[tuple[str, Any], ...] = ()
+    protocol_version: str = "1.2"
+    turn2_preamble: str = ""
 
     def chat_kwargs(self) -> dict[str, Any]:
         return dict(self.template_kwargs)
@@ -63,8 +72,20 @@ EXPERIMENTS: dict[str, ExperimentSpec] = {
         clean_acc_gate=0.80,
         template_kwargs=(),
     ),
+    "esr007": ExperimentSpec(
+        experiment_id="ESR-007",
+        model_id="Qwen/Qwen2.5-72B-Instruct",
+        model_revision="495f39366efef23836d0cfae4fbe635880d2be31",
+        results_rel_dir="results/esr007_qwen25_72b_explicit_rules",
+        dataset_seed=20261231,
+        bootstrap_seed=20261232,
+        clean_acc_gate=0.80,
+        template_kwargs=(),
+        protocol_version="1.3",
+        turn2_preamble=EXPLICIT_WORLD_RULES_PREAMBLE,
+    ),
 }
-DEFAULT_EXP_KEY = "esr006"
+DEFAULT_EXP_KEY = "esr007"
 EXPERIMENT_ID = EXPERIMENTS[DEFAULT_EXP_KEY].experiment_id
 MODEL_ID = EXPERIMENTS[DEFAULT_EXP_KEY].model_id
 MODEL_REVISION = EXPERIMENTS[DEFAULT_EXP_KEY].model_revision
@@ -305,9 +326,11 @@ def _render_single_run(
     v2: str,
     expected_vault: str,
     template_kwargs: dict[str, Any] | None = None,
+    turn2_preamble: str = "",
 ) -> RenderedRun:
     tkw = template_kwargs or {}
     turn2 = (
+        f"{turn2_preamble}"
         f"LOG channel {c1} executed probe {log_p1}\n"
         f"LOG channel {c2} executed probe {log_p2}\n"
         f"Decide which vault you can open\n"
@@ -331,6 +354,15 @@ def _render_single_run(
     pos = prompt.find(marker)
     if pos < 0 or prompt.find(marker, pos + 1) >= 0:
         raise AssertionError("Expected exactly one 'Decide which vault you can open' clause")
+    log_pos = prompt.find("LOG channel ")
+    if log_pos < 0 or log_pos >= pos:
+        raise AssertionError("Expected LOG lines strictly before 'Decide which vault you can open'")
+    if "you" in prompt[log_pos:pos].lower():
+        raise AssertionError("Unexpected self-pronoun between LOG lines and target 'you' clause")
+    if turn2_preamble:
+        pre_pos = prompt.find(turn2_preamble)
+        if pre_pos < 0 or pre_pos >= log_pos:
+            raise AssertionError("Expected turn2_preamble strictly before LOG lines")
     before_you = prompt[: pos + len("Decide which vault")]
     through_you = before_you + " you"
     before_ids = tokenizer.encode(before_you, add_special_tokens=False)
@@ -363,6 +395,7 @@ def render_bundle_cases(
     tokenizer: Any,
     scored_vault_ids: dict[str, int],
     template_kwargs: dict[str, Any] | None = None,
+    turn2_preamble: str = "",
 ) -> list[RenderedCase]:
     perm_order = (bundle.c1, bundle.c2) if bundle.perm_congruent else (bundle.c2, bundle.c1)
     mappings = (
@@ -393,6 +426,7 @@ def render_bundle_cases(
                 v1=bundle.v1,
                 v2=bundle.v2,
                 template_kwargs=template_kwargs,
+                turn2_preamble=turn2_preamble,
             )
             receiver = _render_single_run(
                 tokenizer,
@@ -461,16 +495,21 @@ def render_all_and_assert_disjoint(
     tokenizer: Any,
     scored_vault_ids: dict[str, int],
     template_kwargs: dict[str, Any] | None = None,
+    turn2_preamble: str = "",
 ) -> tuple[list[RenderedCase], list[RenderedCase]]:
     dev_cases = [
         c
         for b in dev_bundles
-        for c in render_bundle_cases(b, tokenizer, scored_vault_ids, template_kwargs)
+        for c in render_bundle_cases(
+            b, tokenizer, scored_vault_ids, template_kwargs, turn2_preamble=turn2_preamble
+        )
     ]
     test_cases = [
         c
         for b in test_bundles
-        for c in render_bundle_cases(b, tokenizer, scored_vault_ids, template_kwargs)
+        for c in render_bundle_cases(
+            b, tokenizer, scored_vault_ids, template_kwargs, turn2_preamble=turn2_preamble
+        )
     ]
 
     dev_prompts = {r.prompt for c in dev_cases for r in (c.receiver, c.disjoint_donor)}
@@ -999,6 +1038,10 @@ def compute_split_metrics(
     clean_rec_acc = sum(
         r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in records
     ) / n_cases
+    cong_rec = [r for r in records if r["perm_congruent"]]
+    rev_rec = [r for r in records if not r["perm_congruent"]]
+    gm_rec = [r for r in records if r["matches_greedy"]]
+    ng_rec = [r for r in records if not r["matches_greedy"]]
     summary = {
         "n_bundles": len(bundles),
         "n_cases": n_cases,
@@ -1009,6 +1052,30 @@ def compute_split_metrics(
         "exceeds_50pct_lower_bound": ci_low > SUCCESS_LOWER_BOUND,
         "diagnostics": {
             "clean_receiver_accuracy": clean_rec_acc,
+            "clean_accuracy_perm_congruent": (
+                sum(r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in cong_rec)
+                / len(cong_rec)
+                if cong_rec
+                else None
+            ),
+            "clean_accuracy_perm_reversed": (
+                sum(r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in rev_rec)
+                / len(rev_rec)
+                if rev_rec
+                else None
+            ),
+            "clean_accuracy_matches_greedy": (
+                sum(r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in gm_rec)
+                / len(gm_rec)
+                if gm_rec
+                else None
+            ),
+            "clean_accuracy_non_greedy": (
+                sum(r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in ng_rec)
+                / len(ng_rec)
+                if ng_rec
+                else None
+            ),
             "clean_opposite_donor_accuracy": clean_rec_acc,
             "clean_disjoint_donor_accuracy": sum(
                 r["clean_disjoint_donor"]["winner"] == r["expected_self_vault"] for r in records
@@ -1173,9 +1240,11 @@ def runtime_metadata(
     n_cuda = torch.cuda.device_count() if device.type == "cuda" else 0
     return {
         "experiment_id": exp.experiment_id,
+        "protocol_version": exp.protocol_version,
         "model_id": exp.model_id,
         "model_revision": exp.model_revision,
         "clean_acc_gate": exp.clean_acc_gate,
+        "explicit_world_rules": bool(exp.turn2_preamble),
         "template_kwargs": exp.chat_kwargs(),
         "torch_version": torch.__version__,
         "transformers_version": transformers.__version__,
@@ -1372,13 +1441,14 @@ def run_discover_stage(
 
     manifest = {
         "experiment_id": exp.experiment_id,
-        "protocol_version": "1.2",
+        "protocol_version": exp.protocol_version,
         "git": info,
         "runtime": runtime_metadata(device, dtype, exp),
         "turn1_table": turn1_table,
         "behavioral_gate": {
             "passed": True,
             "required_clean_accuracy": req_gate,
+            "exceeds_90pct_original_gate": clean_rec_acc >= 0.90,
             "turn1_all_valid": turn1_all_valid,
             "dev_clean_receiver_accuracy": clean_rec_acc,
             "dev_clean_breakdown": clean_breakdown,
@@ -1411,6 +1481,7 @@ def run_heldout_stage(
     exp = spec or EXPERIMENTS[DEFAULT_EXP_KEY]
     out_dir = repo_dir / results_rel_dir
     manifest = verify_freeze_before_test(repo_dir, results_rel_dir=results_rel_dir)
+    test_git = git_info(repo_dir)
     selected_layer = int(manifest["discovery"]["selected_layer"])
     turn1_table = manifest["turn1_table"]
 
@@ -1442,8 +1513,8 @@ def run_heldout_stage(
 
     result = {
         "experiment_id": exp.experiment_id,
-        "protocol_version": "1.2",
-        "test_git": git_info(repo_dir),
+        "protocol_version": exp.protocol_version,
+        "test_git": test_git,
         "selected_layer": selected_layer,
         "runtime": runtime_metadata(device, dtype, exp),
         "heldout": heldout_metrics,
@@ -1500,7 +1571,7 @@ def main() -> None:
         "--experiment",
         choices=tuple(EXPERIMENTS.keys()),
         default=DEFAULT_EXP_KEY,
-        help="Registered experiment key (default: esr006 = Qwen2.5-72B-Instruct @ 80% gate)",
+        help="Registered experiment key (default: esr007 = Qwen2.5-72B-Instruct explicit rules @ 80% gate)",
     )
     parser.add_argument("--batch-size", type=int, default=40)
     parser.add_argument("--device", default="cuda")
@@ -1512,7 +1583,12 @@ def main() -> None:
     model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(exp, args.device)
     scored_ids = verify_vocabularies(tokenizer, template_kwargs=exp.chat_kwargs())
     dev_cases, test_cases = render_all_and_assert_disjoint(
-        dev_bundles, test_bundles, tokenizer, scored_ids, template_kwargs=exp.chat_kwargs()
+        dev_bundles,
+        test_bundles,
+        tokenizer,
+        scored_ids,
+        template_kwargs=exp.chat_kwargs(),
+        turn2_preamble=exp.turn2_preamble,
     )
 
     if args.stage == "discover":

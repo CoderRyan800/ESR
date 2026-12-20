@@ -1,12 +1,13 @@
-# ESR-001..006: Minimal Self-Modeling Pilot
+# ESR-001..007: Minimal Self-Modeling Pilot
 
-Implementation of [SPEC.md](SPEC.md) (Protocol v1.2):
+Implementation of [SPEC.md](SPEC.md) (Protocols v1.2 & v1.3):
 - **ESR-001 (`results/esr001_qwen25_7b/`):** `Qwen/Qwen2.5-7B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.75%` clean accuracy).
 - **ESR-002 (`results/esr002_qwen25_32b/`):** `Qwen/Qwen2.5-32B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`77.00%` clean accuracy: `83.5%` congruent-order, `70.5%` reversed-order).
 - **ESR-003 (`results/esr003_qwen25_72b/`):** `Qwen/Qwen2.5-72B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`83.75%` clean accuracy: `89.5%` congruent-order, `78.0%` reversed-order; `83.5%` greedy-aligned vs `84.0%` non-greedy).
 - **ESR-004 (`results/esr004_qwen3_32b/`):** `Qwen/Qwen3-32B` (non-thinking mode) — stopped cleanly at the pre-discovery 90% Behavioral Gate (`57.25%` clean accuracy).
 - **ESR-005 (`results/esr005_olmo31_32b/`):** `allenai/Olmo-3.1-32B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.25%` clean accuracy).
-- **ESR-006 (`results/esr006_qwen25_72b_gate80/`):** `Qwen/Qwen2.5-72B-Instruct` evaluated with an `80%` pre-discovery Behavioral Gate and the unchanged unconditional `> 50%` held-out 95% CI lower bound.
+- **ESR-006 (`results/esr006_qwen25_72b_gate80/`):** `Qwen/Qwen2.5-72B-Instruct` (Protocol v1.2, implicit world rules, `80%` gate) — passed clean gate (`87.00%` dev / `86.19%` held-out clean accuracy; `86.25%` greedy vs `86.12%` counterfactual), `0.00%` controlled success across all 79 layers (`0..78`), `0.0625%` (`1 / 1,600`, 95% CI `[0.000%, 0.188%]`) on held-out.
+- **ESR-007 (`results/esr007_qwen25_72b_explicit_rules/`):** `Qwen/Qwen2.5-72B-Instruct` (Protocol v1.3, explicit 3-line pre-`LOG` world rules, `80%` gate, unchanged `> 50%` held-out 95% CI lower bound).
 
 ## Repository layout
 

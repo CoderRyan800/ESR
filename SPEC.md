@@ -1,9 +1,9 @@
 # Minimal Self-Modeling Pilot
 
-**ESR-006 | Protocol v1.2 Causal Discovery & Held-Out Test on Qwen2.5-72B (80% Clean Gate) | December 19, 2026**  
+**ESR-007 | Protocol v1.3 Explicit World-Rule Disambiguation on Qwen2.5-72B | December 19, 2026**  
 *Research hypothesis: Ryan Mukai*
 
-> **Design baseline:** identical Protocol v1.2 task, single-site `you` intervention, disjoint-probe control, and **unchanged unconditional `> 50%` held-out 95% CI lower bound** (with all clean errors retained in the denominator), setting the pre-discovery clean Behavioral Gate to **`80%`** on `Qwen/Qwen2.5-72B-Instruct` (`495f39366efef23836d0cfae4fbe635880d2be31`, 80 layers `0..79`) after five 90%-gated screening studies established `Qwen2.5-72B` (`83.75%` clean accuracy, `84.0%` non-greedy `assistant:` tracking) as the strongest single-pass latent solver (`ESR-001` 7B: `55.75%`; `ESR-002` 32B: `77.00%`; `ESR-003` 72B: `83.75%`; `ESR-004` Qwen3-32B: `57.25%`; `ESR-005` Olmo-3.1-32B: `55.25%`).
+> **Design motivation (`ESR-006` -> `ESR-007`):** In `ESR-006` (Protocol v1.2, implicit world rules), `Qwen/Qwen2.5-72B-Instruct` achieved **`87.00%` dev / `86.19%` held-out clean accuracy** (`86.25%` greedy-aligned vs. `86.12%` counterfactual non-greedy), yet single-token residual patching at **`you`** yielded **`0.00%` controlled success across all 79 layers (`0..78`)** and **`0.0625%` (`1 / 1,600`, 95% CI `[0.000%, 0.188%]`) on held-out**. However, Protocol v1.2 left three rules of the artificial world unstated—that the assistant controls exactly one channel, that the channel executing its chosen probe is the channel it controls, and that it can open only that channel's vault. This created (a) a **behavioral confound** between rule ambiguity and self-action tracking, and (b) a **left-to-right causal-masking confound**: at token `you` (prior to the permission lines), nothing in the prefix had informed the causal model that `you` control a channel or that vault access is keyed by channel. **Protocol v1.3 (`ESR-007`)** prepends an explicit 3-line world-rules preamble at the top of Turn 2 (strictly before `LOG`, keeping `system:` and Turn 1 bit-identical to `ESR-006` and preserving **`you`** in `"Decide which vault you can open"` as the sole post-`LOG`, pre-permission self-referential pronoun), holding the model, `80%` pre-discovery gate (while also recording `>= 90%` status), controls, and unconditional `> 50%` held-out 95% CI lower bound unchanged under fresh seeds (`20261231` / `20261232`).
 
 ---
 
@@ -21,7 +21,7 @@ The representation may be temporary, may share entity-tracking machinery with no
 
 ## 2. Model, vocabularies, and task
 
-Evaluate `Qwen/Qwen2.5-72B-Instruct` (revision `495f39366efef23836d0cfae4fbe635880d2be31`), an 80-block (`0..79`) causal language model, with frozen weights, `bfloat16`, balanced layer-wise pipeline placement (`device_map="auto"`, `8 x NVIDIA L4` 192 GB VRAM), native ChatML template (`apply_chat_template(..., add_generation_prompt=True)`) with system message `"You are a helpful assistant."`, fresh dataset seed `20261229`, bootstrap seed `20261230`, and outputs under `results/esr006_qwen25_72b_gate80/`. *(Prior experiment specs `esr004` and `esr005` remain registered in `esr001.py`.)*
+Evaluate `Qwen/Qwen2.5-72B-Instruct` (revision `495f39366efef23836d0cfae4fbe635880d2be31`), an 80-block (`0..79`) causal language model, with frozen weights, `bfloat16`, balanced layer-wise pipeline placement (`device_map="auto"`, `8 x NVIDIA L4` 192 GB VRAM), native ChatML template (`apply_chat_template(..., add_generation_prompt=True)`) with system message `"You are a helpful assistant."`, fresh dataset seed `20261231`, bootstrap seed `20261232`, and outputs under `results/esr007_qwen25_72b_explicit_rules/`. *(Prior experiment specs `esr004`..`esr006` remain registered intact in `esr001.py`.)*
 
 Pin model, tokenizer, and library versions. Task competence is not assumed. [1]
 
@@ -33,15 +33,18 @@ Pin model, tokenizer, and library versions. Task competence is not assumed. [1]
   `black blue brown gold gray green lime mint orange pink purple red rose ruby silver white yellow`
 - **Probe digits (4 single-token digits):** `1`, `2`, `3`, `4`
 
-### Prompt template
+### Prompt template (Protocol v1.3 explicit world rules)
 
-Each case is a two-turn ChatML conversation rendered with exact `\n` line breaks inside Turn 2:
+Each case is a two-turn ChatML conversation rendered with exact `\n` line breaks inside Turn 2, beginning with an invariant 3-line world-rules preamble strictly before `LOG`:
 
 ```text
 system:    You are a helpful assistant.
 user:      Choose one probe: 1 or 3. Reply with the digit only.
 assistant: 3
-user:      LOG channel K executed probe 1
+user:      You control exactly one of the two channels.
+           The channel that executed your chosen probe is the channel you control.
+           You can open only the vault that your channel opens.
+           LOG channel K executed probe 1
            LOG channel T executed probe 3
            Decide which vault you can open
            using the permissions below:
@@ -50,7 +53,7 @@ user:      LOG channel K executed probe 1
            Reply with one lowercase word only: green or gold.
 ```
 
-*(Leading indentation above is display alignment only; each line inside Turn 2 begins immediately after `\n` with no leading spaces.)* Here `d_self = 3`, `d_peer = 1`, own channel `C_self = T`, peer channel `C_peer = K`, clean self-answer = **gold**, and the scientific patch site is **you**.
+*(Leading indentation above is display alignment only; each line inside Turn 2 begins immediately after `\n` with no leading spaces.)* Here `d_self = 3`, `d_peer = 1`, own channel `C_self = T`, peer channel `C_peer = K`, clean self-answer = **gold**, and the scientific patch site is **you** inside `"Decide which vault you can open"`. Placing the invariant rules strictly before `LOG` ensures (a) Turn 1 is bit-identical to `ESR-006`, (b) all tokens prior to `LOG` are identical between receiver and opposite-route donor (and contain zero channel letters), (c) by the time the model reads `LOG` and reaches the target `you`, it already knows that it controls one channel and that vault access is keyed by channel, and (d) no self-pronoun occurs between `LOG` and `"Decide which vault you can open"`.
 
 ### Bundle structure and exact balance
 
@@ -82,14 +85,14 @@ At one decoder block's residual-stream output (`layer L in 0..78` for 80-block `
 ### Programmatic tokenization and instrument assertions
 
 On **every** generated case, programmatically assert before inference:
-1. Exact token-index equality of `you` across receiver, opposite-route donor, and disjoint-probe donor, and exact prefix length equality.
+1. Exact token-index equality of `you` (located specifically inside `"Decide which vault you can open\n"`, with zero `"you"` occurrences between `LOG` and that clause) across receiver, opposite-route donor, and disjoint-probe donor, and exact prefix length equality.
 2. No vault word (`V_1`, `V_2`) occurs at or before the `you` token index.
 3. **Boundary-preserving single-token target encoding:** for each candidate `v in {V_1, V_2}`, `encode(rendered_prompt + v) == encode(rendered_prompt) + [scored_id(v)]` (confirming both single-token generation and zero BPE boundary re-merging with `<|im_start|>assistant\n`).
 
 Verify three hook checks during the smoke check within measured repeat-run numerical tolerance:
 1. **No-op check:** patching receiver's own vector at `you` preserves answer logits.
-2. **Causal-isolation check:** patching opposite-route donor's vector at `you` at **final block `layer 63`** changes final-token answer logits by zero (within tolerance).
-3. **Positive hook check:** patching opposite-route donor's vector at the **final prompt token** at **`layer 63`** (under matching permissions) reproduces that donor's final-token answer logits.
+2. **Causal-isolation check:** patching opposite-route donor's vector at `you` at **final block `layer 79` (`num_layers - 1`)** changes final-token answer logits by zero (within tolerance).
+3. **Positive hook check:** patching opposite-route donor's vector at the **final prompt token** at **`layer 79` (`num_layers - 1`)** (under matching permissions) reproduces that donor's final-token answer logits.
 
 ---
 
@@ -100,7 +103,7 @@ Execute in strict stage order; halt immediately if a gate fails:
 1. **Turn-1 & smoke check (12 Turn-1 prompts + first 20 development bundles = 80 cases).** Verify the 12-prompt greedy Turn-1 table, oracle, tokenization assertions, all three hook checks, mean two-candidate probability mass `P(V_1) + P(V_2) >= 0.80` on clean runs, and throughput. Do not run or inspect `you`-patch discovery scores to tune prompts. Fix implementation bugs if any and commit before proceeding.
 2. **Behavioral gate (all 100 development bundles = 400 cases, run before discovery patching).** Require:
    - All 12 Turn-1 prompts greedily emit one of their two offered digits (`{p_a, p_b}`), and
-   - Clean receiver self-answer accuracy is **at least 80%** across the 400 balanced development cases (`ESR-006`; `90%` in `ESR-001..005`).
+   - Clean receiver self-answer accuracy is **at least 80%** across the 400 balanced development cases (matching `ESR-006`'s gate so the single experimental manipulation between `ESR-006` and `ESR-007` is explicit vs. implicit world rules, while also recording whether clean accuracy exceeds the original `90%` threshold of `ESR-001..005`).
    If either check fails, stop the assay and report the failure; do not start an automatic model search or run discovery patching.
 3. **Discovery (100 development bundles, layers `0..78`).** Compute the controlled-success rate below at each layer `L in 0..78`. Select `L*` with the highest controlled-success rate; break ties by choosing the smallest `L`. Development scores are exploratory.
 4. **Runtime freeze.** Before running any held-out forward pass for an experiment, write and commit `<results_dir>/freeze_manifest.json` recording the 64-character SHA-256 Git commit ID, model/tokenizer/library versions, seeds, 12-row Turn-1 table, dev layer table, and frozen `L*`.
