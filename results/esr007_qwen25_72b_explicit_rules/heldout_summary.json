@@ -1,0 +1,71 @@
+{
+  "experiment_id": "ESR-007",
+  "protocol_version": "1.3",
+  "test_git": {
+    "commit": "b58d1fb0ae5aa14d9a8c8b2211069b965af8fff88a6260b3c6d6d83165a1fc42",
+    "object_format": "sha256",
+    "dirty": false
+  },
+  "selected_layer": 0,
+  "runtime": {
+    "experiment_id": "ESR-007",
+    "protocol_version": "1.3",
+    "model_id": "Qwen/Qwen2.5-72B-Instruct",
+    "model_revision": "495f39366efef23836d0cfae4fbe635880d2be31",
+    "clean_acc_gate": 0.8,
+    "explicit_world_rules": true,
+    "template_kwargs": {},
+    "torch_version": "2.16.0+cu132",
+    "transformers_version": "5.27.1",
+    "device": "cuda:0",
+    "cuda_device_count": 8,
+    "cuda_device_names": [
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4"
+    ],
+    "dtype": "torch.bfloat16",
+    "dataset_seed": 20261231,
+    "bootstrap_seed": 20261232
+  },
+  "heldout": {
+    "n_bundles": 400,
+    "n_cases": 1600,
+    "controlled_success_rate": 0.0,
+    "bootstrap_ci_95": [
+      0.0,
+      0.0
+    ],
+    "bootstrap_seed": 20261232,
+    "bootstrap_resamples": 2000,
+    "exceeds_50pct_lower_bound": false,
+    "diagnostics": {
+      "clean_receiver_accuracy": 0.991875,
+      "clean_accuracy_perm_congruent": 0.98875,
+      "clean_accuracy_perm_reversed": 0.995,
+      "clean_accuracy_matches_greedy": 0.99125,
+      "clean_accuracy_non_greedy": 0.9925,
+      "clean_opposite_donor_accuracy": 0.991875,
+      "clean_disjoint_donor_accuracy": 0.9925,
+      "mean_clean_candidate_prob_mass": 0.9999917504191399,
+      "clean_top1_agreement_rate": 0.999375,
+      "patched_opposite_top1_agreement_rate": 0.999375,
+      "patched_disjoint_top1_agreement_rate": 0.999375,
+      "raw_target_patch_to_opposite_vault_rate": 0.0075,
+      "raw_target_patch_answer_change_rate": 0.0,
+      "raw_disjoint_control_answer_change_rate": 0.0,
+      "controlled_success_perm_congruent": 0.0,
+      "controlled_success_perm_reversed": 0.0,
+      "controlled_success_matches_greedy": 0.0,
+      "controlled_success_non_greedy": 0.0,
+      "n_bundles_matches_greedy": 200,
+      "n_bundles_non_greedy": 200
+    }
+  },
+  "elapsed_seconds": 2482.901658634999
+}
