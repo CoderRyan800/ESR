@@ -7,7 +7,7 @@ Implementation of [SPEC.md](SPEC.md) (Protocols v1.2 & v1.3):
 - **ESR-004 (`results/esr004_qwen3_32b/`):** `Qwen/Qwen3-32B` (non-thinking mode) — stopped cleanly at the pre-discovery 90% Behavioral Gate (`57.25%` clean accuracy).
 - **ESR-005 (`results/esr005_olmo31_32b/`):** `allenai/Olmo-3.1-32B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.25%` clean accuracy).
 - **ESR-006 (`results/esr006_qwen25_72b_gate80/`):** `Qwen/Qwen2.5-72B-Instruct` (Protocol v1.2, implicit world rules, `80%` gate) — passed clean gate (`87.00%` dev / `86.19%` held-out clean accuracy; `86.25%` greedy vs `86.12%` counterfactual), `0.00%` controlled success across all 79 layers (`0..78`), `0.0625%` (`1 / 1,600`, 95% CI `[0.000%, 0.188%]`) on held-out.
-- **ESR-007 (`results/esr007_qwen25_72b_explicit_rules/`):** `Qwen/Qwen2.5-72B-Instruct` (Protocol v1.3, explicit 3-line pre-`LOG` world rules, `80%` gate, unchanged `> 50%` held-out 95% CI lower bound).
+- **ESR-007 (`results/esr007_qwen25_72b_explicit_rules/`):** `Qwen/Qwen2.5-72B-Instruct` (Protocol v1.3, explicit 3-line pre-`LOG` world rules, `80%` gate) — passed clean gate and cleared the original `90%` threshold (`98.75%` dev / `99.19%` held-out clean accuracy; `99.13%` greedy vs `99.25%` counterfactual; `98.88%` congruent vs `99.50%` reversed), while `you`-patching yielded `0.00%` controlled success across all 79 layers (`0..78`, peak mean logit shift `+0.134` at layer 54 vs `+13.56` clean margin) and `0.00%` (`0 / 1,600`, 95% CI `[0.000%, 0.000%]`) on held-out.
 
 ## Repository layout
 
