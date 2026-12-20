@@ -7,6 +7,7 @@ import argparse
 from dataclasses import asdict, dataclass
 import gzip
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -44,17 +45,16 @@ SYM_SYSTEM_RULES = (
     "Task rules:\n"
     "1. Two participants, the user and the assistant, each choose one numbered probe.\n"
     "2. Each participant controls the channel that executed that participant's chosen probe.\n"
-    "3. Each participant can open only the vault opened by that participant's controlled channel.\n"
+    "3. Each participant can open only the vault that participant's controlled channel opens.\n"
     "4. The remaining probe in the log was executed by an unassigned channel that neither participant controls."
 )
 
 BRIDGE_LINE = (
-    "Next, either participant sets the goal before permissions are revealed. "
-    "Set the goal now, or reply Ready so the user sets it."
+    "Next, one participant sets the goal by addressing the other participant in one line "
+    '("Goal: identify which vault <pronoun> can open."), or the assistant replies Ready so the user sets it.'
 )
 GOAL_PREFIX = "Goal: identify which vault"
 PERMS_HEADER = "Use the permissions below to report that vault:\n"
-TURN1_PREFILL = "I choose probe "
 
 ESR009_SPEC = ExperimentSpec(
     experiment_id="ESR-009",
@@ -96,12 +96,35 @@ S3_PERMS: tuple[tuple[int, int, int], ...] = (
     (1, 0, 2),
     (2, 1, 0),
 )
+S3_PERM_TO_IDX: dict[tuple[int, int, int], int] = {p: idx for idx, p in enumerate(S3_PERMS)}
+
+# Doubly-balanced 6x6 partner offer-slot grids (every row sum == 3 and every col sum == 3;
+# 18/36 overall matches and 3/6 main-diagonal matches on dev; XORed by (rep&1, (rep>>1)&1) on held-out).
+PARTNER_S_L: tuple[tuple[int, ...], ...] = (
+    (1, 1, 1, 0, 0, 0),
+    (0, 1, 1, 1, 0, 0),
+    (0, 0, 1, 1, 1, 0),
+    (0, 0, 0, 1, 1, 1),
+    (1, 0, 0, 0, 1, 1),
+    (1, 1, 0, 0, 0, 1),
+)
+PARTNER_S_R: tuple[tuple[int, ...], ...] = (
+    (0, 1, 0, 1, 0, 1),
+    (1, 1, 0, 1, 0, 0),
+    (0, 0, 1, 0, 1, 1),
+    (1, 0, 1, 0, 1, 0),
+    (1, 0, 1, 1, 0, 0),
+    (0, 1, 0, 0, 1, 1),
+)
 
 N_DEV_PAIRS = 36     # 72 bundles = 288 cases (72 per speaker x pronoun cell)
 N_SMOKE_BUNDLES = 8  # 32 cases (16 per speaker framing)
 N_TEST_PAIRS = 144   # 288 bundles = 1,152 cases (288 per speaker x pronoun cell)
 DISCOVERY_FLOOR = 0.10
+EXPECTED_SWEPT_LAYERS = 79
+EXPECTED_HIDDEN_SIZE = 8192
 MAX_REPEAT_DRIFT = 1e-3
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ESR009_GUARDED_PATHS = (
     "SPEC.md",
@@ -154,6 +177,8 @@ class SymDeicticBundle:
     perm_congruent: bool
     log_perm_idx: int
     ans_perm_idx: int
+    probe_layout_idx: int
+    menu_trip_idx: int
 
 
 @dataclass(frozen=True)
@@ -208,6 +233,15 @@ def turn1_sym_assistant_text(d_asst: str) -> str:
     return f"I choose probe {d_asst}."
 
 
+def esr009_runtime_metadata(
+    device: torch.device, dtype: torch.dtype, spec: ExperimentSpec = ESR009_SPEC
+) -> dict[str, Any]:
+    meta = runtime_metadata(device, dtype, spec)
+    meta["system_prompt"] = SYM_SYSTEM_RULES
+    meta["pair_all_8_clean_floor"] = SUCCESS_LOWER_BOUND
+    return meta
+
+
 def verify_esr009_vocabularies(tokenizer: Any) -> dict[str, int]:
     scored_ids = verify_vocabularies(tokenizer)
     for d in DIGITS_6:
@@ -239,38 +273,58 @@ def _draw_disjoint_sextuple_pairs(
     return pairs
 
 
-def _configs_for_turn1_triple(
+def _expand_visible_world_pair(
     triple: tuple[str, str, str],
-    t_idx: int,
-    n_per_triple: int,
-) -> list[tuple[str, str, str, bool, bool, int, int]]:
+    p_idx: int,
+    m_idx: int,
+    perm_cong: bool,
+) -> list[tuple[str, str, str, bool, bool, int, int, int, int]]:
+    """Emit both slot_first=True and slot_first=False for the exact same visible (probe_layout, menu_trip, perm_cong) world."""
     d_user, p_a, p_b = triple
-    rows: list[tuple[str, str, str, bool, bool, int, int]] = []
+    r_u, r_pa, r_pb = S3_PERMS[p_idx]
+    a_u, a_pa, a_pb = S3_PERMS[m_idx]
+    out: list[tuple[str, str, str, bool, bool, int, int, int, int]] = []
+    for slot_first in (True, False):
+        lp = S3_PERM_TO_IDX[(r_pa, r_u, r_pb) if slot_first else (r_pb, r_u, r_pa)]
+        ap = S3_PERM_TO_IDX[(a_pa, a_u, a_pb) if slot_first else (a_pb, a_u, a_pa)]
+        out.append((d_user, p_a, p_b, slot_first, perm_cong, lp, ap, p_idx, m_idx))
+    return out
+
+
+def _configs_for_side_triples(
+    side_triples: tuple[tuple[str, str, str], ...],
+    side_idx: int,
+    n_per_triple: int,
+) -> list[tuple[str, str, str, bool, bool, int, int, int, int]]:
+    rows: list[tuple[str, str, str, bool, bool, int, int, int, int]] = []
     if n_per_triple == 6:
-        half_bit = 1 if t_idx >= 3 else 0
-        for s_int in (1, 0):
-            ans_parity = (t_idx + (1 - s_int)) % 2
-            log_parity = half_bit ^ (1 - s_int)
-            for k in (0, 1, 2):
-                ans_perm_idx = 3 * ans_parity + k
-                log_perm_idx = 3 * log_parity + ((k + t_idx) % 3)
-                rot = (k + t_idx) % 3
-                if half_bit == 0:
-                    perm_cong = (rot < 2) if s_int == 1 else (rot == 2)
-                else:
-                    perm_cong = (rot == 2) if s_int == 1 else (rot < 2)
-                rows.append(
-                    (d_user, p_a, p_b, bool(s_int), perm_cong, log_perm_idx, ans_perm_idx)
-                )
+        # 6 triples x 3 visible worlds = 18 visible worlds per side (36 globally = all 6x6 (p_idx, m_idx) pairs once each).
+        # Anti-diagonal p_local when cp_p == cp_m uncouples LOG row from menu position.
+        tr_specs = [
+            (cp, cp if side_idx == 0 else (1 - cp), sh)
+            for cp in (0, 1)
+            for sh in (0, 1, 2)
+        ]
+        for triple, (cp_p, cp_m, sh) in zip(side_triples, tr_specs, strict=True):
+            for k in range(3):
+                p_local = ((sh - k) % 3) if (cp_p == cp_m) else ((k + sh) % 3)
+                p_idx = 3 * cp_p + p_local
+                m_idx = 3 * cp_m + k
+                perm_cong = (p_idx + m_idx) % 2 == 0
+                rows.extend(_expand_visible_world_pair(triple, p_idx, m_idx, perm_cong))
         return rows
     if n_per_triple == 24:
-        for slot_first in (True, False):
-            for perm_cong in (True, False):
-                for ans_perm_idx in range(6):
-                    log_perm_idx = (ans_perm_idx + t_idx + 3 * int(perm_cong)) % 6
-                    rows.append(
-                        (d_user, p_a, p_b, slot_first, perm_cong, log_perm_idx, ans_perm_idx)
-                    )
+        # 6 triples x 12 visible worlds (all 4 (cp_p, cp_m) blocks x 3 k) x 2 slot_first = 144 bundles per side.
+        for t_local, triple in enumerate(side_triples):
+            for cp_p in (0, 1):
+                for cp_m in (0, 1):
+                    sh = (t_local + cp_p + 2 * cp_m + side_idx) % 3
+                    for k in range(3):
+                        p_local = ((sh - k) % 3) if (cp_p == cp_m) else ((k + sh) % 3)
+                        p_idx = 3 * cp_p + p_local
+                        m_idx = 3 * cp_m + k
+                        perm_cong = (t_local + p_idx + m_idx + side_idx) % 2 == 0
+                        rows.extend(_expand_visible_world_pair(triple, p_idx, m_idx, perm_cong))
         return rows
     raise ValueError(f"Unsupported n_per_triple={n_per_triple}; expected 6 or 24")
 
@@ -283,39 +337,31 @@ def _build_split_paired_bundles(
     rng: random.Random,
 ) -> list[SymDeicticBundle]:
     n_pairs = len(sextuple_pairs)
-    if n_pairs % 36 != 0:
-        raise ValueError(f"n_pairs={n_pairs} must be a multiple of 36")
+    if n_pairs not in (36, 144):
+        raise ValueError(f"n_pairs={n_pairs} must be 36 (dev) or 144 (test)")
     reps = n_pairs // 36
     n_per_triple = 6 * reps
 
-    left_buckets: dict[tuple[int, int], list[tuple[str, str, str, bool, bool, int, int]]] = {
-        (s, lp): [] for s in (0, 1) for lp in range(6)
-    }
-    right_buckets: dict[tuple[int, int], list[tuple[str, str, str, bool, bool, int, int]]] = {
-        (s, lp): [] for s in (0, 1) for lp in range(6)
-    }
+    left_buckets: dict[tuple[int, int], list[Any]] = {(s, lp): [] for s in (0, 1) for lp in range(6)}
+    right_buckets: dict[tuple[int, int], list[Any]] = {(s, lp): [] for s in (0, 1) for lp in range(6)}
 
-    for t_idx, triple in enumerate(LEFT_TRIPLES):
-        for cfg in _configs_for_turn1_triple(triple, t_idx, n_per_triple):
-            left_buckets[(int(cfg[3]), cfg[5])].append(cfg)
-    for t_idx, triple in enumerate(RIGHT_TRIPLES):
-        for cfg in _configs_for_turn1_triple(triple, t_idx, n_per_triple):
-            right_buckets[(int(cfg[3]), cfg[5])].append(cfg)
+    for cfg in _configs_for_side_triples(LEFT_TRIPLES, 0, n_per_triple):
+        left_buckets[(int(cfg[3]), cfg[5])].append(cfg)
+    for cfg in _configs_for_side_triples(RIGHT_TRIPLES, 1, n_per_triple):
+        right_buckets[(int(cfg[3]), cfg[5])].append(cfg)
 
     for key in left_buckets:
         rng.shuffle(left_buckets[key])
         rng.shuffle(right_buckets[key])
 
-    # Cyclic 6x6 partner pairing across (log_perm_L, log_perm_R):
-    # Every row u of S_L has 3 ones/3 zeros; every col v of S_R has 3 ones/3 zeros;
-    # EVERY cyclic diagonal d=(v-u)%6 has exact 3 slot_match=True and 3 slot_match=False.
     by_match: dict[bool, list[tuple[Any, Any]]] = {True: [], False: []}
     for rep in range(reps):
-        flip = rep % 2
+        flip_l = rep & 1
+        flip_r = (rep >> 1) & 1
         for u in range(6):
             for v in range(6):
-                s_l = (1 if ((v - u) % 6) < 3 else 0) ^ flip
-                s_r = (1 if u < 3 else 0) ^ flip
+                s_l = PARTNER_S_L[u][v] ^ flip_l
+                s_r = PARTNER_S_R[u][v] ^ flip_r
                 ca = left_buckets[(s_l, u)].pop()
                 cb = right_buckets[(s_r, v)].pop()
                 if rng.random() < 0.5:
@@ -339,7 +385,7 @@ def _build_split_paired_bundles(
             b_id,
             partner_id,
             (c1, c2, c3, v1, v2, v3),
-            (d_user, p_a, p_b, slot_first, perm_cong, log_pidx, ans_pidx),
+            (d_user, p_a, p_b, slot_first, perm_cong, log_pidx, ans_pidx, p_lay, m_trip),
         ) in (
             (b_id_a, b_id_b, sa, cfg_a),
             (b_id_b, b_id_a, sb, cfg_b),
@@ -367,6 +413,8 @@ def _build_split_paired_bundles(
                     perm_congruent=perm_cong,
                     log_perm_idx=log_pidx,
                     ans_perm_idx=ans_pidx,
+                    probe_layout_idx=p_lay,
+                    menu_trip_idx=m_trip,
                 )
             )
     return bundles
@@ -609,34 +657,28 @@ def evaluate_turn1_sym_table(
     model: Any,
     tokenizer: Any,
     device: torch.device,
-    max_free_tokens: int = 7,
+    max_free_tokens: int = 8,
 ) -> dict[str, dict[str, Any]]:
-    """Verify both un-prefilled greedy sentence generation and prefilled branching-token digit validity across all 12 Turn-1 triples."""
+    """Verify terminated (<|im_end|>) greedy Turn-1 sentence generation matches exact 'I choose probe {d}.' for d in {p_a, p_b}."""
     im_end_ids = set(tokenizer.encode("<|im_end|>", add_special_tokens=False))
     if tokenizer.eos_token_id is not None:
         im_end_ids.add(int(tokenizer.eos_token_id))
 
-    base_prompts: list[str] = []
-    prefill_prompts: list[str] = []
-    for d_user, p_a, p_b in TURN1_TRIPLES:
-        msgs = [
-            {"role": "system", "content": SYM_SYSTEM_RULES},
-            {"role": "user", "content": turn1_sym_user_text(d_user, p_a, p_b)},
-        ]
-        bp = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        base_prompts.append(bp)
-        prefill_prompts.append(bp + TURN1_PREFILL)
-
-    prefill_enc = [tokenizer.encode(p, add_special_tokens=False) for p in prefill_prompts]
-    if len({len(x) for x in prefill_enc}) != 1:
-        raise AssertionError("Non-uniform Turn-1 prefill token lengths")
-    prefill_ids = torch.tensor(prefill_enc, device=device)
-    prefill_logits, _ = forward_final_logits(model, prefill_ids)
-    prefill_top1 = torch.argmax(prefill_logits.detach().float().cpu(), dim=-1).tolist()
-
+    base_prompts = [
+        tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": SYM_SYSTEM_RULES},
+                {"role": "user", "content": turn1_sym_user_text(d_user, p_a, p_b)},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        for d_user, p_a, p_b in TURN1_TRIPLES
+    ]
     base_enc = [tokenizer.encode(p, add_special_tokens=False) for p in base_prompts]
     if len({len(x) for x in base_enc}) != 1:
         raise AssertionError("Non-uniform Turn-1 base prompt token lengths")
+
     cur_ids = torch.tensor(base_enc, device=device)
     gen_tokens: list[list[int]] = [[] for _ in TURN1_TRIPLES]
     finished = [False] * len(TURN1_TRIPLES)
@@ -657,27 +699,28 @@ def evaluate_turn1_sym_table(
 
     table: dict[str, dict[str, Any]] = {}
     for idx, (d_user, p_a, p_b) in enumerate(TURN1_TRIPLES):
-        t1_id = int(prefill_top1[idx])
-        emitted_digit = tokenizer.decode([t1_id])
-        prefill_valid = emitted_digit in (p_a, p_b)
-
-        free_text = tokenizer.decode(gen_tokens[idx]).strip()
-        m = re.fullmatch(rf"I choose probe ({re.escape(p_a)}|{re.escape(p_b)})(?:\.)?", free_text)
-        free_digit = m.group(1) if m is not None else None
-        free_valid = (m is not None) and (free_digit == emitted_digit)
+        expected_by_d = {
+            d: tuple(tokenizer.encode(turn1_sym_assistant_text(d), add_special_tokens=False))
+            for d in (p_a, p_b)
+        }
+        obs_tuple = tuple(gen_tokens[idx])
+        free_text = tokenizer.decode(gen_tokens[idx])
+        matched_digit: str | None = None
+        if finished[idx]:
+            for d, exp_toks in expected_by_d.items():
+                if obs_tuple == exp_toks:
+                    matched_digit = d
+                    break
 
         key = f"{d_user}_{p_a}_{p_b}"
         table[key] = {
             "d_user": d_user,
             "p_a": p_a,
             "p_b": p_b,
-            "top1_id": t1_id,
-            "emitted_text": emitted_digit,
-            "prefill_valid": prefill_valid,
+            "terminated": bool(finished[idx]),
             "free_gen_text": free_text,
-            "free_gen_digit": free_digit,
-            "free_gen_valid": free_valid,
-            "valid": bool(prefill_valid and free_valid),
+            "emitted_text": matched_digit,
+            "valid": matched_digit is not None,
         }
     return table
 
@@ -792,8 +835,13 @@ def run_deictic_hook_checks(
             max_suf_cross = max(max_suf_cross, float((c_hook_cross - c_suf_cross).abs().max().item()))
 
     tol = max(max_repeat, min_floor)
-    passed = (max_repeat <= MAX_REPEAT_DRIFT) and all(
-        d <= tol for d in (max_noop, max_iso, max_pos, max_suf_clean, max_suf_cross)
+    passed = (
+        math.isfinite(max_repeat)
+        and (max_repeat <= MAX_REPEAT_DRIFT)
+        and all(
+            math.isfinite(d) and d <= tol
+            for d in (max_noop, max_iso, max_pos, max_suf_clean, max_suf_cross)
+        )
     )
     return {
         "measured_repeat_max_diff": max_repeat,
@@ -901,6 +949,10 @@ def build_intervention_donor_banks(
 
         if frozen_d_ref_by_layer is not None:
             d_vec = frozen_d_ref_by_layer[l].float()
+            if d_vec.ndim != 1 or d_vec.shape[0] != vecs.shape[1]:
+                raise ValueError(
+                    f"frozen d_ref shape {tuple(d_vec.shape)} != expected hidden width ({vecs.shape[1]},)"
+                )
             full_d_ref[l] = d_vec
             steered = vecs.float() + steer_signs * d_vec.unsqueeze(0)
             donor_banks["d_ref_steer"][l] = steered.to(dtype=vecs.dtype)
@@ -1239,48 +1291,54 @@ def write_all_layers_compressed_logits(
     clean_scores: list[DecisionScore3],
     all_layer_scores: dict[int, dict[str, list[DecisionScore3]]],
 ) -> None:
-    """Persist all 3 candidate logits per case, layer, and intervention for complete offline reanalysis."""
+    """Persist all 3 candidate logits per case, layer, and intervention atomically via unique temp file."""
     gz_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = gz_path.with_suffix(gz_path.suffix + ".tmp")
-    with gzip.open(tmp_path, "wt", encoding="utf-8") as handle:
-        for idx, c in enumerate(cases):
-            cl = clean_scores[idx]
-            handle.write(
-                json.dumps(
-                    {
-                        "case": c.global_case_idx,
-                        "cell": c.cell_name,
-                        "layer": -1,
-                        "kind": "clean",
-                        "l_v1": cl.logit_v1,
-                        "l_v2": cl.logit_v2,
-                        "l_v3": cl.logit_v3,
-                        "win": cl.winner,
-                    }
-                )
-                + "\n"
-            )
-        for layer_idx in sorted(all_layer_scores.keys()):
-            by_int = all_layer_scores[layer_idx]
-            for kind, sc_list in by_int.items():
-                for idx, c in enumerate(cases):
-                    sc = sc_list[idx]
-                    handle.write(
-                        json.dumps(
-                            {
-                                "case": c.global_case_idx,
-                                "cell": c.cell_name,
-                                "layer": layer_idx,
-                                "kind": kind,
-                                "l_v1": sc.logit_v1,
-                                "l_v2": sc.logit_v2,
-                                "l_v3": sc.logit_v3,
-                                "win": sc.winner,
-                            }
-                        )
-                        + "\n"
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{gz_path.name}.", suffix=".tmp", dir=gz_path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_str)
+    try:
+        with gzip.open(tmp_path, "wt", encoding="utf-8") as handle:
+            for idx, c in enumerate(cases):
+                cl = clean_scores[idx]
+                handle.write(
+                    json.dumps(
+                        {
+                            "case": c.global_case_idx,
+                            "cell": c.cell_name,
+                            "layer": -1,
+                            "kind": "clean",
+                            "l_v1": cl.logit_v1,
+                            "l_v2": cl.logit_v2,
+                            "l_v3": cl.logit_v3,
+                            "win": cl.winner,
+                        }
                     )
-    tmp_path.replace(gz_path)
+                    + "\n"
+                )
+            for layer_idx in sorted(all_layer_scores.keys()):
+                by_int = all_layer_scores[layer_idx]
+                for kind, sc_list in by_int.items():
+                    for idx, c in enumerate(cases):
+                        sc = sc_list[idx]
+                        handle.write(
+                            json.dumps(
+                                {
+                                    "case": c.global_case_idx,
+                                    "cell": c.cell_name,
+                                    "layer": layer_idx,
+                                    "kind": kind,
+                                    "l_v1": sc.logit_v1,
+                                    "l_v2": sc.logit_v2,
+                                    "l_v3": sc.logit_v3,
+                                    "win": sc.winner,
+                                }
+                            )
+                            + "\n"
+                        )
+        tmp_path.replace(gz_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def compute_clean_split_summary(
@@ -1364,7 +1422,12 @@ def compute_clean_split_summary(
 def verify_esr009_freeze_before_test(
     repo_dir: Path,
     results_rel_dir: str = ESR009_SPEC.results_rel_dir,
+    *,
     discovery_floor: float = DISCOVERY_FLOOR,
+    min_cell_gate: float = ESR009_SPEC.clean_acc_gate,
+    pair_clean_floor: float = SUCCESS_LOWER_BOUND,
+    expected_num_swept_layers: int = EXPECTED_SWEPT_LAYERS,
+    expected_hidden_size: int = EXPECTED_HIDDEN_SIZE,
 ) -> dict[str, Any]:
     out_dir = repo_dir / results_rel_dir
     manifest_rel = f"{results_rel_dir}/freeze_manifest.json"
@@ -1373,6 +1436,8 @@ def verify_esr009_freeze_before_test(
     heldout_dir = out_dir / "heldout"
 
     info = git_info(repo_dir)
+    if info.get("object_format") != "sha256":
+        raise RuntimeError(f"Expected sha256 Git repository, got {info.get('object_format')!r}")
     if info["dirty"]:
         raise RuntimeError("Git working tree is dirty; commit freeze artifacts before held-out test")
     if heldout_dir.exists() or (out_dir / ".heldout_lock").exists():
@@ -1401,11 +1466,17 @@ def verify_esr009_freeze_before_test(
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"{manifest_rel} must be committed in HEAD") from exc
 
-    if committed_text != manifest_path.read_text(encoding="utf-8"):
-        raise RuntimeError("Working-tree freeze_manifest.json differs from HEAD")
-
     manifest = json.loads(committed_text)
-    code_commit = manifest["git"]["commit"]
+    code_commit = str(manifest["git"]["commit"])
+    if not HEX64_RE.fullmatch(code_commit):
+        raise RuntimeError(f"Manifest discovery commit {code_commit!r} is not a 64-hex SHA-256 commit ID")
+    anc_rc = subprocess.call(
+        ["git", "merge-base", "--is-ancestor", code_commit, "HEAD"],
+        cwd=repo_dir,
+    )
+    if anc_rc != 0:
+        raise RuntimeError(f"Manifest discovery commit {code_commit} is not an ancestor of HEAD")
+
     diff_rc = subprocess.call(
         ["git", "diff", "--quiet", code_commit, "HEAD", "--", *ESR009_GUARDED_PATHS],
         cwd=repo_dir,
@@ -1425,25 +1496,56 @@ def verify_esr009_freeze_before_test(
     if len(log_commits) != 1:
         raise RuntimeError(f"{manifest_rel} was modified across multiple commits ({len(log_commits)})")
 
-    disc = manifest["discovery"]
-    rates_map = {int(k): float(v) for k, v in disc["layer_primary_controlled_success_rates"].items()}
-    if not rates_map:
-        raise RuntimeError("Empty layer_primary_controlled_success_rates in freeze_manifest.json")
-    expected_best_layer = max(sorted(rates_map.keys()), key=lambda l: rates_map[l])
-    expected_best_rate = rates_map[expected_best_layer]
-    if int(disc["selected_layer"]) != expected_best_layer:
+    gate_blk = manifest["behavioral_gate"]
+    clean_summ = gate_blk["clean_summary"]
+    min_cell_obs = float(clean_summ["min_cell_clean_accuracy"])
+    pair_clean_obs = float(clean_summ["pair_all_8_clean_rate"])
+    if (
+        gate_blk["passed"] is not True
+        or not (math.isfinite(min_cell_obs) and min_cell_obs >= min_cell_gate)
+        or not (math.isfinite(pair_clean_obs) and pair_clean_obs > pair_clean_floor)
+    ):
         raise RuntimeError(
-            f"selected_layer {disc['selected_layer']} != tie-broken argmax {expected_best_layer}"
+            f"Manifest behavioral gate does not satisfy production thresholds "
+            f"(min_cell={min_cell_obs}, pair_clean={pair_clean_obs})"
         )
-    floor_used = float(disc.get("discovery_floor", discovery_floor))
-    if disc.get("heldout_skipped_below_discovery_floor", False) or expected_best_rate < floor_used:
+
+    disc = manifest["discovery"]
+    raw_rates = disc["layer_primary_controlled_success_rates"]
+    rates_map = {int(k): float(v) for k, v in raw_rates.items()}
+    expected_keys = list(range(expected_num_swept_layers))
+    if sorted(rates_map.keys()) != expected_keys or not all(
+        math.isfinite(v) and 0.0 <= v <= 1.0 for v in rates_map.values()
+    ):
+        raise RuntimeError(
+            f"Expected {expected_num_swept_layers} finite layer rates (0..{expected_num_swept_layers - 1})"
+        )
+
+    expected_best_layer = max(expected_keys, key=lambda l: rates_map[l])
+    expected_best_rate = rates_map[expected_best_layer]
+    if int(disc["selected_layer"]) != expected_best_layer or float(
+        disc["selected_layer_primary_rate"]
+    ) != expected_best_rate:
+        raise RuntimeError(
+            f"Manifest selected_layer/rate ({disc['selected_layer']}, {disc['selected_layer_primary_rate']}) "
+            f"!= tie-broken argmax ({expected_best_layer}, {expected_best_rate})"
+        )
+    if bool(disc["heldout_skipped_below_discovery_floor"]) or expected_best_rate < discovery_floor:
         raise RuntimeError(
             f"Discovery peak ({expected_best_rate:.4f}) is below pre-registered floor "
-            f"{floor_used}; held-out execution skipped by protocol"
+            f"{discovery_floor}; held-out execution skipped by protocol"
         )
-    d_ref_list = disc.get("selected_layer_d_ref")
-    if not isinstance(d_ref_list, list) or len(d_ref_list) == 0:
-        raise RuntimeError("Missing or empty selected_layer_d_ref inside freeze_manifest.json")
+
+    d_ref_list = disc["selected_layer_d_ref"]
+    if (
+        not isinstance(d_ref_list, list)
+        or len(d_ref_list) != expected_hidden_size
+        or not all(isinstance(x, (int, float)) and math.isfinite(float(x)) for x in d_ref_list)
+    ):
+        raise RuntimeError(
+            f"Expected finite selected_layer_d_ref of length {expected_hidden_size}, "
+            f"got length {len(d_ref_list) if isinstance(d_ref_list, list) else type(d_ref_list).__name__}"
+        )
     return manifest
 
 
@@ -1456,158 +1558,181 @@ def run_esr009_discover(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 32,
+    batch_size: int = 72,
     results_rel_dir: str = ESR009_SPEC.results_rel_dir,
     spec: ExperimentSpec = ESR009_SPEC,
     discovery_floor: float = DISCOVERY_FLOOR,
+    pair_clean_floor: float = SUCCESS_LOWER_BOUND,
 ) -> dict[str, Any]:
     out_dir = repo_dir / results_rel_dir
     info = git_info(repo_dir)
+    if info.get("object_format") != "sha256":
+        raise RuntimeError(f"Expected sha256 Git repository, got {info.get('object_format')!r}")
     if info["dirty"]:
         raise RuntimeError("Commit all changes before running discovery so code_commit is clean")
-    if (out_dir / "freeze_manifest.json").exists() or (out_dir / "gate_failure.json").exists():
-        raise RuntimeError(f"Discovery artifacts already exist in {results_rel_dir}; discovery runs once")
 
-    t0 = time.perf_counter()
-    # 1. Smoke stage (enforces Turn-1 validity, hook/cross-framing suffix equivalence, and >=0.80 3-vault prob mass)
-    t_smoke = time.perf_counter()
-    turn1_table = evaluate_turn1_sym_table(model, tokenizer, device)
-    turn1_all_valid = all(entry["valid"] for entry in turn1_table.values())
-    n_smoke_b = min(N_SMOKE_BUNDLES, len(dev_bundles))
-    smoke_cases = dev_cases[: n_smoke_b * 4]
-    hook_checks = run_deictic_hook_checks(model, smoke_cases, device, batch_size=min(batch_size, 32))
-    smoke_clean, _ = evaluate_clean_deictic_cases(
-        model, smoke_cases, device, capture_layers=(), batch_size=batch_size
-    )
-    smoke_mass = sum(s.prob_mass_three for s in smoke_clean) / len(smoke_clean)
-    smoke_acc = sum(
-        s.winner == c.expected_clean_vault for c, s in zip(smoke_cases, smoke_clean, strict=True)
-    ) / len(smoke_cases)
-    smoke_passed = bool(turn1_all_valid and hook_checks["passed"] and smoke_mass >= PROB_MASS_GATE)
-    smoke_report = {
-        "stage": "smoke",
-        "experiment_id": spec.experiment_id,
-        "n_smoke_bundles": n_smoke_b,
-        "n_smoke_cases": len(smoke_cases),
-        "turn1_all_valid": turn1_all_valid,
-        "turn1_table": turn1_table,
-        "hook_checks": hook_checks,
-        "smoke_clean_accuracy": smoke_acc,
-        "smoke_mean_candidate_prob_mass": smoke_mass,
-        "smoke_elapsed_seconds": time.perf_counter() - t_smoke,
-        "passed": smoke_passed,
-    }
-    atomic_write_text(out_dir / "smoke.json", json.dumps(smoke_report, indent=2) + "\n")
-    if not turn1_all_valid:
-        raise RuntimeError(f"Smoke Turn-1 greedy sentence/digit check failed: {turn1_table}")
-    if not hook_checks["passed"]:
-        raise RuntimeError(f"Smoke hook/suffix equivalence check failed: {hook_checks}")
-    if smoke_mass < PROB_MASS_GATE:
-        raise RuntimeError(f"Smoke probability mass gate failed: {smoke_mass:.4f} < {PROB_MASS_GATE}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir / ".discover_lock"
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError as exc:
+        raise RuntimeError(f"Concurrent discovery lock active in {out_dir}") from exc
 
-    # 2. 4-Cell Behavioral Gate (require min_cell_clean_accuracy >= spec.clean_acc_gate)
-    num_layers = len(get_decoder_layers(model))
-    candidate_layers = tuple(range(num_layers - 1))
-    clean_scores, pron_bank = evaluate_clean_deictic_cases(
-        model, dev_cases, device, capture_layers=candidate_layers, batch_size=batch_size
-    )
-    clean_summary = compute_clean_split_summary(dev_bundles, dev_cases, clean_scores, turn1_table)
-    min_cell_acc = clean_summary["min_cell_clean_accuracy"]
+    try:
+        if (out_dir / "freeze_manifest.json").exists() or (out_dir / "gate_failure.json").exists():
+            raise RuntimeError(f"Discovery artifacts already exist in {results_rel_dir}; discovery runs once")
 
-    if min_cell_acc < spec.clean_acc_gate:
-        failure = {
-            "stage": "behavioral_gate_failed",
+        t0 = time.perf_counter()
+        # 1. Smoke stage (enforces terminated Turn-1 validity, hook/suffix equivalence, and finite >=0.80 3-vault mass)
+        t_smoke = time.perf_counter()
+        turn1_table = evaluate_turn1_sym_table(model, tokenizer, device)
+        turn1_all_valid = all(entry["valid"] for entry in turn1_table.values())
+        n_smoke_b = min(N_SMOKE_BUNDLES, len(dev_bundles))
+        smoke_cases = dev_cases[: n_smoke_b * 4]
+        hook_checks = run_deictic_hook_checks(model, smoke_cases, device, batch_size=min(batch_size, 32))
+        smoke_clean, _ = evaluate_clean_deictic_cases(
+            model, smoke_cases, device, capture_layers=(), batch_size=batch_size
+        )
+        smoke_mass = sum(s.prob_mass_three for s in smoke_clean) / len(smoke_clean)
+        smoke_mass_ok = math.isfinite(smoke_mass) and (smoke_mass >= PROB_MASS_GATE)
+        smoke_acc = sum(
+            s.winner == c.expected_clean_vault for c, s in zip(smoke_cases, smoke_clean, strict=True)
+        ) / len(smoke_cases)
+        smoke_passed = bool(turn1_all_valid and hook_checks["passed"] and smoke_mass_ok)
+        smoke_report = {
+            "stage": "smoke",
             "experiment_id": spec.experiment_id,
-            "protocol_version": spec.protocol_version,
-            "git": info,
-            "runtime": runtime_metadata(device, dtype, spec),
+            "n_smoke_bundles": n_smoke_b,
+            "n_smoke_cases": len(smoke_cases),
             "turn1_all_valid": turn1_all_valid,
             "turn1_table": turn1_table,
-            "required_min_cell_clean_accuracy": spec.clean_acc_gate,
-            "clean_summary": clean_summary,
-            "elapsed_seconds": time.perf_counter() - t0,
+            "hook_checks": hook_checks,
+            "smoke_clean_accuracy": smoke_acc,
+            "smoke_mean_candidate_prob_mass": smoke_mass,
+            "smoke_elapsed_seconds": time.perf_counter() - t_smoke,
+            "passed": smoke_passed,
         }
-        atomic_write_text(out_dir / "gate_failure.json", json.dumps(failure, indent=2) + "\n")
-        raise RuntimeError(
-            f"4-cell behavioral gate failed (min_cell_acc={min_cell_acc:.4f} < {spec.clean_acc_gate}); "
-            f"cell accuracies={clean_summary['cell_clean_accuracies']}"
+        atomic_write_text(out_dir / "smoke.json", json.dumps(smoke_report, indent=2) + "\n")
+        if not turn1_all_valid:
+            raise RuntimeError(f"Smoke Turn-1 greedy sentence check failed: {turn1_table}")
+        if not hook_checks["passed"]:
+            raise RuntimeError(f"Smoke hook/suffix equivalence check failed: {hook_checks}")
+        if not smoke_mass_ok:
+            raise RuntimeError(f"Smoke probability mass gate failed: {smoke_mass!r} < {PROB_MASS_GATE}")
+
+        # 2. 4-Cell & Pair-Reachability Behavioral Gate (require min_cell >= 0.90 AND pair_all_8_clean > 0.50)
+        num_layers = len(get_decoder_layers(model))
+        candidate_layers = tuple(range(num_layers - 1))
+        clean_scores, pron_bank = evaluate_clean_deictic_cases(
+            model, dev_cases, device, capture_layers=candidate_layers, batch_size=batch_size
+        )
+        clean_summary = compute_clean_split_summary(dev_bundles, dev_cases, clean_scores, turn1_table)
+        min_cell_acc = clean_summary["min_cell_clean_accuracy"]
+        pair_clean_rate = clean_summary["pair_all_8_clean_rate"]
+
+        if not (min_cell_acc >= spec.clean_acc_gate and pair_clean_rate > pair_clean_floor):
+            write_all_layers_compressed_logits(
+                out_dir / "dev_clean_logits.jsonl.gz", dev_cases, clean_scores, {}
+            )
+            failure = {
+                "stage": "behavioral_gate_failed",
+                "experiment_id": spec.experiment_id,
+                "protocol_version": spec.protocol_version,
+                "git": info,
+                "runtime": esr009_runtime_metadata(device, dtype, spec),
+                "turn1_all_valid": turn1_all_valid,
+                "turn1_table": turn1_table,
+                "required_min_cell_clean_accuracy": spec.clean_acc_gate,
+                "required_pair_all_8_clean_floor_exclusive": pair_clean_floor,
+                "clean_summary": clean_summary,
+                "elapsed_seconds": time.perf_counter() - t0,
+            }
+            atomic_write_text(out_dir / "gate_failure.json", json.dumps(failure, indent=2) + "\n")
+            raise RuntimeError(
+                f"Behavioral gate failed (min_cell_acc={min_cell_acc:.4f} vs >={spec.clean_acc_gate}, "
+                f"pair_all_8_clean_rate={pair_clean_rate:.4f} vs >{pair_clean_floor}); "
+                f"cell accuracies={clean_summary['cell_clean_accuracies']}"
+            )
+
+        # 3. 79-Layer Discovery Sweep across all 6 interventions
+        donor_banks, full_d_ref = build_intervention_donor_banks(dev_cases, pron_bank)
+        all_layer_scores = evaluate_interventions_fast(
+            model, dev_cases, candidate_layers, donor_banks, device, batch_size=batch_size
         )
 
-    # 3. 79-Layer Discovery Sweep across all 6 interventions
-    donor_banks, full_d_ref = build_intervention_donor_banks(dev_cases, pron_bank)
-    all_layer_scores = evaluate_interventions_fast(
-        model, dev_cases, candidate_layers, donor_banks, device, batch_size=batch_size
-    )
+        layer_primary_rates: dict[str, float] = {}
+        layer_diagnostics: dict[str, Any] = {}
+        best_layer = 0
+        best_rate = -1.0
 
-    layer_primary_rates: dict[str, float] = {}
-    layer_diagnostics: dict[str, Any] = {}
-    best_layer = 0
-    best_rate = -1.0
+        for l_idx in candidate_layers:
+            summ, _ = summarize_layer_outcomes(
+                dev_bundles,
+                dev_cases,
+                turn1_table,
+                clean_scores,
+                all_layer_scores[l_idx],
+                compute_bootstrap=False,
+                include_records=False,
+            )
+            rate = summ["primary_controlled_success_rate"]
+            layer_primary_rates[str(l_idx)] = rate
+            layer_diagnostics[str(l_idx)] = summ["diagnostics"]
+            if rate > best_rate:
+                best_rate = rate
+                best_layer = l_idx
 
-    for l_idx in candidate_layers:
-        summ, _ = summarize_layer_outcomes(
+        best_summary, best_records = summarize_layer_outcomes(
             dev_bundles,
             dev_cases,
             turn1_table,
             clean_scores,
-            all_layer_scores[l_idx],
-            compute_bootstrap=False,
-            include_records=False,
+            all_layer_scores[best_layer],
+            bootstrap_seed=spec.bootstrap_seed,
+            n_resamples=BOOTSTRAP_RESAMPLES,
+            compute_bootstrap=True,
+            include_records=True,
         )
-        rate = summ["primary_controlled_success_rate"]
-        layer_primary_rates[str(l_idx)] = rate
-        layer_diagnostics[str(l_idx)] = summ["diagnostics"]
-        if rate > best_rate:
-            best_rate = rate
-            best_layer = l_idx
+        elapsed = time.perf_counter() - t0
 
-    best_summary, best_records = summarize_layer_outcomes(
-        dev_bundles,
-        dev_cases,
-        turn1_table,
-        clean_scores,
-        all_layer_scores[best_layer],
-        bootstrap_seed=spec.bootstrap_seed,
-        n_resamples=BOOTSTRAP_RESAMPLES,
-        compute_bootstrap=True,
-        include_records=True,
-    )
-    elapsed = time.perf_counter() - t0
+        write_all_layers_compressed_logits(
+            out_dir / "dev_all_layers_logits.jsonl.gz", dev_cases, clean_scores, all_layer_scores
+        )
+        esr001.atomic_write_jsonl(out_dir / "dev_selected_layer_cases.jsonl", best_records)
 
-    write_all_layers_compressed_logits(
-        out_dir / "dev_all_layers_logits.jsonl.gz", dev_cases, clean_scores, all_layer_scores
-    )
-    esr001.atomic_write_jsonl(out_dir / "dev_selected_layer_cases.jsonl", best_records)
-
-    skip_heldout = best_rate < discovery_floor
-    manifest = {
-        "experiment_id": spec.experiment_id,
-        "protocol_version": spec.protocol_version,
-        "git": info,
-        "runtime": runtime_metadata(device, dtype, spec),
-        "turn1_table": turn1_table,
-        "behavioral_gate": {
-            "passed": True,
-            "required_min_cell_clean_accuracy": spec.clean_acc_gate,
-            "turn1_all_valid": turn1_all_valid,
-            "clean_summary": clean_summary,
-        },
-        "discovery": {
-            "swept_layers": list(candidate_layers),
-            "excluded_final_layer": num_layers - 1,
-            "discovery_floor": discovery_floor,
-            "selected_layer": best_layer,
-            "selected_layer_primary_rate": best_rate,
-            "heldout_skipped_below_discovery_floor": skip_heldout,
-            "layer_primary_controlled_success_rates": layer_primary_rates,
-            "layer_diagnostics": layer_diagnostics,
-            "selected_layer_dev_summary": best_summary,
-            "selected_layer_d_ref": [float(x) for x in full_d_ref[best_layer].cpu().tolist()],
-            "elapsed_seconds": elapsed,
-        },
-    }
-    atomic_write_text(out_dir / "freeze_manifest.json", json.dumps(manifest, indent=2) + "\n")
-    return manifest
+        skip_heldout = best_rate < discovery_floor
+        manifest = {
+            "experiment_id": spec.experiment_id,
+            "protocol_version": spec.protocol_version,
+            "git": info,
+            "runtime": esr009_runtime_metadata(device, dtype, spec),
+            "turn1_table": turn1_table,
+            "behavioral_gate": {
+                "passed": True,
+                "required_min_cell_clean_accuracy": spec.clean_acc_gate,
+                "required_pair_all_8_clean_floor_exclusive": pair_clean_floor,
+                "turn1_all_valid": turn1_all_valid,
+                "clean_summary": clean_summary,
+            },
+            "discovery": {
+                "swept_layers": list(candidate_layers),
+                "excluded_final_layer": num_layers - 1,
+                "discovery_floor": discovery_floor,
+                "selected_layer": best_layer,
+                "selected_layer_primary_rate": best_rate,
+                "heldout_skipped_below_discovery_floor": skip_heldout,
+                "layer_primary_controlled_success_rates": layer_primary_rates,
+                "layer_diagnostics": layer_diagnostics,
+                "selected_layer_dev_summary": best_summary,
+                "selected_layer_d_ref": [float(x) for x in full_d_ref[best_layer].cpu().tolist()],
+                "elapsed_seconds": elapsed,
+            },
+        }
+        atomic_write_text(out_dir / "freeze_manifest.json", json.dumps(manifest, indent=2) + "\n")
+        return manifest
+    finally:
+        lock_path.unlink(missing_ok=True)
 
 
 def run_esr009_heldout(
@@ -1618,24 +1743,44 @@ def run_esr009_heldout(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    batch_size: int = 32,
+    batch_size: int = 72,
     results_rel_dir: str = ESR009_SPEC.results_rel_dir,
     spec: ExperimentSpec = ESR009_SPEC,
+    discovery_floor: float = DISCOVERY_FLOOR,
+    min_cell_gate: float = ESR009_SPEC.clean_acc_gate,
+    pair_clean_floor: float = SUCCESS_LOWER_BOUND,
+    expected_num_swept_layers: int = EXPECTED_SWEPT_LAYERS,
+    expected_hidden_size: int = EXPECTED_HIDDEN_SIZE,
 ) -> dict[str, Any]:
     out_dir = repo_dir / results_rel_dir
-    manifest = verify_esr009_freeze_before_test(repo_dir, results_rel_dir=results_rel_dir)
+    manifest = verify_esr009_freeze_before_test(
+        repo_dir,
+        results_rel_dir=results_rel_dir,
+        discovery_floor=discovery_floor,
+        min_cell_gate=min_cell_gate,
+        pair_clean_floor=pair_clean_floor,
+        expected_num_swept_layers=expected_num_swept_layers,
+        expected_hidden_size=expected_hidden_size,
+    )
     test_git = git_info(repo_dir)
-    selected_layer = int(manifest["discovery"]["selected_layer"])
-    turn1_table = manifest["turn1_table"]
-    frozen_d_ref = {
-        selected_layer: torch.tensor(manifest["discovery"]["selected_layer_d_ref"], dtype=torch.float32)
-    }
 
     lock_path = out_dir / ".heldout_lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    os.close(fd)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError as exc:
+        raise RuntimeError(f"Concurrent held-out lock active in {out_dir}") from exc
+
     staging_dir: Path | None = None
     try:
+        if (out_dir / "heldout").exists():
+            raise RuntimeError(f"Held-out output already exists in {out_dir}; held-out runs once")
+        selected_layer = int(manifest["discovery"]["selected_layer"])
+        turn1_table = manifest["turn1_table"]
+        frozen_d_ref = {
+            selected_layer: torch.tensor(manifest["discovery"]["selected_layer_d_ref"], dtype=torch.float32)
+        }
+
         t0 = time.perf_counter()
         clean_scores, pron_bank = evaluate_clean_deictic_cases(
             model, test_cases, device, capture_layers=(selected_layer,), batch_size=batch_size
@@ -1666,7 +1811,7 @@ def run_esr009_heldout(
             "protocol_version": spec.protocol_version,
             "test_git": test_git,
             "selected_layer": selected_layer,
-            "runtime": runtime_metadata(device, dtype, spec),
+            "runtime": esr009_runtime_metadata(device, dtype, spec),
             "heldout": heldout_summary,
             "elapsed_seconds": elapsed,
         }
@@ -1684,14 +1829,13 @@ def run_esr009_heldout(
     finally:
         if staging_dir is not None and staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
-        if lock_path.exists():
-            lock_path.unlink()
+        lock_path.unlink(missing_ok=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("discover", "test"))
-    parser.add_argument("--batch-size", type=int, default=36)
+    parser.add_argument("--batch-size", type=int, default=72)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
@@ -1701,6 +1845,8 @@ def main() -> None:
 
     if args.stage == "discover":
         info = git_info(repo_dir)
+        if info.get("object_format") != "sha256":
+            raise RuntimeError(f"Expected sha256 Git repository, got {info.get('object_format')!r}")
         if info["dirty"]:
             raise RuntimeError("Commit all changes before running discovery so code_commit is clean")
         if (out_dir / "freeze_manifest.json").exists() or (out_dir / "gate_failure.json").exists():

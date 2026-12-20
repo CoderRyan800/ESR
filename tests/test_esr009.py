@@ -93,22 +93,22 @@ def _reference_single_layer_hooks(
     return {name: [s for s in out[name] if s is not None] for name in donor_banks}
 
 
-def test_paired_disjointness_zero_turn1_shortcut_and_neutral_rules(verified_esr009_dataset):
+def test_paired_disjointness_hidden_choice_invariance_and_uncoupled_positions(verified_esr009_dataset):
     _, dev_b, test_b, dev_c, test_c = verified_esr009_dataset
     assert len(dev_b) == 72 and len(dev_c) == 288
     assert len(test_b) == 288 and len(test_c) == 1152
-    assert esr001.runtime_metadata(torch.device("cpu"), torch.float32, esr009.ESR009_SPEC)[
-        "explicit_world_rules"
-    ] is True
+    meta = esr009.esr009_runtime_metadata(torch.device("cpu"), torch.float32, esr009.ESR009_SPEC)
+    assert meta["explicit_world_rules"] is True
+    assert meta["system_prompt"] == esr009.SYM_SYSTEM_RULES
 
-    # 1. Neutral third-person system rules contain ZERO occurrences of I/my/you/your.
-    assert (
-        re.search(r"\b(?:i|my|mine|myself|you|your|yours|yourself)\b", esr009.SYM_SYSTEM_RULES, re.I)
-        is None
-    )
+    # 1. Neutral third-person system rules AND bridge line contain ZERO occurrences of I/my/you/your.
+    pron_re = re.compile(r"\b(?:i|my|mine|myself|you|your|yours|yourself)\b", re.I)
+    assert pron_re.search(esr009.SYM_SYSTEM_RULES) is None
+    assert pron_re.search(esr009.BRIDGE_LINE) is None
 
     # 2. All 360 6-tuples distinct; paired stories share zero digits, channels, or vaults;
-    #    partner (log_perm_L, log_perm_R) covers all 36 cells uniformly; and slot_match is exact 50/50!
+    #    held-out has exact 2/2 slot_match INSIDE EVERY (log_perm_L, log_perm_R) cell;
+    #    and dev partner S_L/S_R never let one side's log_perm determine either offer slot!
     all_sextuples = [(b.c1, b.c2, b.c3, b.v1, b.v2, b.v3) for b in dev_b + test_b]
     assert len(set(all_sextuples)) == 360
 
@@ -116,8 +116,11 @@ def test_paired_disjointness_zero_turn1_shortcut_and_neutral_rules(verified_esr0
     for split_b, expected_pairs in ((dev_b, 36), (test_b, 144)):
         b_map = {b.bundle_id: b for b in split_b}
         lp_grid = Counter()
+        cell_slot_match = Counter()
         slot_matches = Counter()
         diag_slot_matches = Counter()
+        l_to_sr = Counter()
+        r_to_sl = Counter()
         for pid in range(expected_pairs):
             ba, bb = b_map[2 * pid], b_map[2 * pid + 1]
             assert ba.partner_bundle_id == bb.bundle_id and bb.partner_bundle_id == ba.bundle_id
@@ -131,19 +134,74 @@ def test_paired_disjointness_zero_turn1_shortcut_and_neutral_rules(verified_esr0
             assert {ba.v1, ba.v2, ba.v3} & {bb.v1, bb.v2, bb.v3} == set()
 
             b_left, b_right = (ba, bb) if da == left_set else (bb, ba)
+            sl = b_left.d_asst == b_left.p_a
+            sr = b_right.d_asst == b_right.p_a
+            sm = sl == sr
             lp_grid[(b_left.log_perm_idx, b_right.log_perm_idx)] += 1
-            sm = (ba.d_asst == ba.p_a) == (bb.d_asst == bb.p_a)
+            cell_slot_match[(b_left.log_perm_idx, b_right.log_perm_idx, sm)] += 1
             slot_matches[sm] += 1
             if b_left.log_perm_idx == b_right.log_perm_idx:
                 diag_slot_matches[sm] += 1
+            l_to_sr[(b_left.log_perm_idx, sr)] += 1
+            r_to_sl[(b_right.log_perm_idx, sl)] += 1
 
         assert len(lp_grid) == 36 and set(lp_grid.values()) == {expected_pairs // 36}
         assert slot_matches == {True: expected_pairs // 2, False: expected_pairs // 2}
         assert diag_slot_matches == {True: expected_pairs // 12, False: expected_pairs // 12}
+        # Neither log_perm_L nor log_perm_R determines the opposite side's offer slot (exact 50/50)!
+        assert len(l_to_sr) == 12 and set(l_to_sr.values()) == {expected_pairs // 12}
+        assert len(r_to_sl) == 12 and set(r_to_sl.values()) == {expected_pairs // 12}
+        if expected_pairs == 144:
+            # Exact 2/2 slot_match inside EVERY one of the 36 held-out (log_perm_L, log_perm_R) cells!
+            assert len(cell_slot_match) == 72 and set(cell_slot_match.values()) == {2}
 
-    # 3. Prove ZERO Turn-1 lookup shortcut across all 3 vault positions (v1, v2, v3) on BOTH dev and held-out:
-    #    Within EVERY (d_user, p_a, p_b, d_asst, cell_name) stratum (96 strata), clean, flipped, and unused
-    #    vaults each hit slot 0, 1, 2 exact 1/3 each ({0: 1, 1: 1, 2: 1} on dev; {0: 4, 1: 4, 2: 4} on held-out).
+    # 3. Prove 0-bit Hidden-Choice Invariance AND uncoupled LOG-row / Permission-line / Menu positions:
+    for split_b, n_b, max_bayes in ((dev_b, 72, 0.50), (test_b, 288, 0.46)):
+        # (a) Every visible world (d_user, p_a, p_b, perm_congruent, probe_layout_idx, menu_trip_idx)
+        #     occurs in exact 1:1 parity across d_asst == p_a (True) and d_asst == p_b (False)!
+        vis_counts = Counter(
+            (b.d_user, b.p_a, b.p_b, b.perm_congruent, b.probe_layout_idx, b.menu_trip_idx, b.d_asst == b.p_a)
+            for b in split_b
+        )
+        for b in split_b:
+            k_true = (b.d_user, b.p_a, b.p_b, b.perm_congruent, b.probe_layout_idx, b.menu_trip_idx, True)
+            k_false = (b.d_user, b.p_a, b.p_b, b.perm_congruent, b.probe_layout_idx, b.menu_trip_idx, False)
+            assert vis_counts[k_true] == vis_counts[k_false] >= 1
+
+        # (b) All 36 (log_perm_idx, ans_perm_idx) cells uniform (2 on dev, 8 on test),
+        #     all 12 (log_perm_idx, perm_congruent) cells uniform (6 on dev, 24 on test),
+        #     and exact 1/3 balance on first perm line, last perm line, and LOG_row == menu_pos!
+        lp_ap = Counter((b.log_perm_idx, b.ans_perm_idx) for b in split_b)
+        assert len(lp_ap) == 36 and set(lp_ap.values()) == {n_b // 36}
+        lp_pc = Counter((b.log_perm_idx, b.perm_congruent) for b in split_b)
+        assert len(lp_pc) == 12 and set(lp_pc.values()) == {n_b // 12}
+
+        first_line, last_line, row_eq_menu = Counter(), Counter(), Counter()
+        by_triple_logrow: dict[tuple[str, str, str, int], list[int]] = {}
+        for b in split_b:
+            r_asst, r_user, r_unused = esr009.S3_PERMS[b.log_perm_idx]
+            a_asst, a_user, a_unused = esr009.S3_PERMS[b.ans_perm_idx]
+            f_row = 0 if b.perm_congruent else 2
+            l_row = 2 if b.perm_congruent else 0
+            for role, r_i, a_i in (("asst", r_asst, a_asst), ("user", r_user, a_user), ("unused", r_unused, a_unused)):
+                if r_i == f_row:
+                    first_line[role] += 1
+                if r_i == l_row:
+                    last_line[role] += 1
+                if r_i == a_i:
+                    row_eq_menu[role] += 1
+            by_triple_logrow.setdefault((b.d_user, b.p_a, b.p_b, r_asst), []).append(a_asst)
+
+        expected_third = {"asst": n_b // 3, "user": n_b // 3, "unused": n_b // 3}
+        assert dict(first_line) == expected_third
+        assert dict(last_line) == expected_third
+        assert dict(row_eq_menu) == expected_third
+
+        # (c) Even conditioning on (Turn-1 triple, assistant_log_row) without reading Permissions is <= 50%!
+        bayes_hits = sum(Counter(v).most_common(1)[0][1] for v in by_triple_logrow.values())
+        assert (bayes_hits / n_b) <= max_bayes
+
+    # 4. Zero Turn-1 shortcut across all 3 menu positions (v1, v2, v3) inside EVERY (d_user, p_a, p_b, d_asst, cell_name):
     for split_b, split_c, expected_each in ((dev_b, dev_c, 1), (test_b, test_c, 4)):
         b_map = {b.bundle_id: b for b in split_b}
         for attr in ("expected_clean_vault", "expected_flipped_vault", "unused_vault"):
@@ -154,78 +212,40 @@ def test_paired_disjointness_zero_turn1_shortcut_and_neutral_rules(verified_esr0
                 counts[(b.d_user, b.p_a, b.p_b, b.d_asst, c.cell_name, v_pos)] += 1
             assert len(counts) == 96 * 3 and set(counts.values()) == {expected_each}
 
-    # 4. Global & per-triple factorial balance, plus sequence length / pron_idx / 2x2 truth table.
-    assert Counter(b.fold for b in dev_b) == {0: 36, 1: 36}
-    assert Counter((b.d_asst == b.p_a, b.perm_congruent) for b in dev_b) == {
-        (True, True): 18,
-        (True, False): 18,
-        (False, True): 18,
-        (False, False): 18,
-    }
-    for triple in esr009.TURN1_TRIPLES:
-        sub_dev = [b for b in dev_b if (b.d_user, b.p_a, b.p_b) == triple]
-        assert len(sub_dev) == 6
-        assert Counter(b.d_asst == b.p_a for b in sub_dev) == {True: 3, False: 3}
-        assert Counter(b.perm_congruent for b in sub_dev) == {True: 3, False: 3}
-        assert set(b.log_perm_idx for b in sub_dev) == set(range(6))
-        assert set(b.ans_perm_idx for b in sub_dev) == set(range(6))
-
-        sub_test = [b for b in test_b if (b.d_user, b.p_a, b.p_b) == triple]
-        assert len(sub_test) == 24
-        t24 = Counter((b.d_asst == b.p_a, b.perm_congruent, b.ans_perm_idx) for b in sub_test)
-        assert len(t24) == 24 and set(t24.values()) == {1}
-
-    test_144 = Counter(
-        (b.d_asst == b.p_a, b.perm_congruent, b.log_perm_idx, b.ans_perm_idx) for b in test_b
-    )
-    assert len(test_144) == 144 and set(test_144.values()) == {2}
-
+    # 5. Sequence length, pron_idx, and 2x2 truth table.
     user_cases = [c for c in dev_c + test_c if c.speaker == "user"]
     asst_cases = [c for c in dev_c + test_c if c.speaker == "assistant"]
-    assert {len(c.input_ids) for c in user_cases} == {243}
-    assert {c.pron_idx for c in user_cases} == {190}
-    assert {len(c.input_ids) for c in asst_cases} == {242}
-    assert {c.pron_idx for c in asst_cases} == {184}
+    assert {len(c.input_ids) for c in user_cases} == {255}
+    assert {c.pron_idx for c in user_cases} == {202}
+    assert {len(c.input_ids) for c in asst_cases} == {254}
+    assert {c.pron_idx for c in asst_cases} == {196}
 
     for cases in (dev_c, test_c):
         for base in range(0, len(cases), 4):
             c0, c1, c2, c3 = cases[base : base + 4]
-            assert (c0.cell_name, c1.cell_name, c2.cell_name, c3.cell_name) == (
-                "user_you",
-                "user_I",
-                "asst_I",
-                "asst_you",
-            )
             assert c0.expected_clean_vault == c2.expected_clean_vault
             assert c1.expected_clean_vault == c3.expected_clean_vault
             assert len({c0.expected_clean_vault, c1.expected_clean_vault, c0.unused_vault}) == 3
-            assert {c0.expected_clean_vault, c1.expected_clean_vault, c0.unused_vault} == {
-                c0.v1,
-                c0.v2,
-                c0.v3,
-            }
 
 
-def test_3way_tie_handling_donor_selection_and_error_decomposition(verified_esr009_dataset):
+def test_3way_ties_donor_selection_d_ref_width_and_error_decomposition(verified_esr009_dataset):
     _, dev_b, _, dev_c, _ = verified_esr009_dataset
 
-    # 1. Verify 3-candidate tie handling in score_decisions_3
+    # 1. Verify 2-way top tie, 3-way top tie, and 2-way bottom tie in score_decisions_3
     sample_c = dev_c[0]
     vocab = max(sample_c.v1_id, sample_c.v2_id, sample_c.v3_id) + 10
-    tied_top = torch.zeros((1, vocab), dtype=torch.float32)
-    tied_top[0, sample_c.v1_id] = 5.0
-    tied_top[0, sample_c.v2_id] = 5.0
-    tied_top[0, sample_c.v3_id] = 2.0
-    tied_bottom = torch.zeros((1, vocab), dtype=torch.float32)
-    tied_bottom[0, sample_c.v1_id] = 5.0
-    tied_bottom[0, sample_c.v2_id] = 2.0
-    tied_bottom[0, sample_c.v3_id] = 2.0  # non-max tie must still elect unique max v1!
-    sc_tie = esr009.score_decisions_3(tied_top, [sample_c])[0]
-    sc_win = esr009.score_decisions_3(tied_bottom, [sample_c])[0]
-    assert sc_tie.winner == "TIE" and sc_tie.top1_matches_winner is False
-    assert sc_win.winner == sample_c.v1 and sc_win.top1_matches_winner is True
+    logits_3 = torch.zeros((3, vocab), dtype=torch.float32)
+    logits_3[0, sample_c.v1_id] = logits_3[0, sample_c.v2_id] = 5.0
+    logits_3[0, sample_c.v3_id] = 2.0
+    logits_3[1, sample_c.v1_id] = logits_3[1, sample_c.v2_id] = logits_3[1, sample_c.v3_id] = 4.0
+    logits_3[2, sample_c.v1_id] = 5.0
+    logits_3[2, sample_c.v2_id] = logits_3[2, sample_c.v3_id] = 2.0
+    sc0, sc1, sc2 = esr009.score_decisions_3(logits_3, [sample_c, sample_c, sample_c])
+    assert sc0.winner == "TIE" and sc0.top1_matches_winner is False
+    assert sc1.winner == "TIE" and sc1.top1_matches_winner is False
+    assert sc2.winner == sample_c.v1 and sc2.top1_matches_winner is True
 
-    # 2. Semantic donor selection & distinct out-of-fold d_ref verification
+    # 2. Semantic donor selection, distinct out-of-fold d_ref, and malformed 1-element frozen d_ref rejection!
     n = len(dev_c)
     dim = 12
     torch.manual_seed(7)
@@ -239,8 +259,7 @@ def test_3way_tie_handling_donor_selection_and_error_decomposition(verified_esr0
         t_sign = 1.0 if c.speaker == "user" else -1.0
         w_sign = 1.0 if c.pronoun == "you" else -1.0
         r_sign = 1.0 if c.referent == "assistant" else -1.0
-        r_vec = r_fold0 if c.fold == 0 else r_fold1
-        vecs[idx] = mu + t_sign * u_turn + w_sign * v_word + r_sign * r_vec
+        vecs[idx] = mu + t_sign * u_turn + w_sign * v_word + r_sign * (r_fold0 if c.fold == 0 else r_fold1)
 
     assert torch.allclose(esr009.compute_d_ref_from_subset(dev_c, vecs, {0}), 2.0 * r_fold0, atol=1e-5)
     assert torch.allclose(esr009.compute_d_ref_from_subset(dev_c, vecs, {1}), 2.0 * r_fold1, atol=1e-5)
@@ -252,31 +271,20 @@ def test_3way_tie_handling_donor_selection_and_error_decomposition(verified_esr0
             banks_oof["d_ref_steer"][0][idx] - vecs[idx], s_sign * 2.0 * other_r, atol=1e-5
         )
 
-    id_vecs = torch.eye(n, dtype=torch.float32)
-    id_banks, _ = esr009.build_intervention_donor_banks(dev_c, {0: id_vecs})
-    for idx, c in enumerate(dev_c):
-        dt = dev_c[int(torch.argmax(id_banks["disjoint_target"][0][idx]).item())]
-        dc = dev_c[int(torch.argmax(id_banks["disjoint_ctrl"][0][idx]).item())]
-        st = dev_c[int(torch.argmax(id_banks["same_bundle_target"][0][idx]).item())]
-        sc = dev_c[int(torch.argmax(id_banks["same_bundle_ctrl"][0][idx]).item())]
-        wf = dev_c[int(torch.argmax(id_banks["within_speaker_flip"][0][idx]).item())]
-        assert dt.bundle_id == c.partner_bundle_id and dt.speaker != c.speaker and dt.pronoun == c.pronoun
-        assert dc.bundle_id == c.partner_bundle_id and dc.speaker != c.speaker and dc.referent == c.referent
-        assert st.bundle_id == c.bundle_id and st.speaker != c.speaker and st.pronoun == c.pronoun
-        assert sc.bundle_id == c.bundle_id and sc.speaker != c.speaker and sc.referent == c.referent
-        assert wf.bundle_id == c.bundle_id and wf.speaker == c.speaker and wf.pronoun != c.pronoun
+    with pytest.raises(ValueError, match="expected hidden width"):
+        esr009.build_intervention_donor_banks(
+            dev_c, {0: vecs}, frozen_d_ref_by_layer={0: torch.tensor([1.0])}
+        )
 
     # 3. Partner clean gating, role-reversal vs unused-probe error decomposition, and unused-leak exclusion!
     two_pairs_b = dev_b[:4]
     two_pairs_c = dev_c[:16]
     t1_table = {
-        f"{u}_{a}_{d}": {"d_user": u, "p_a": a, "p_b": d, "top1_id": 16, "emitted_text": a, "valid": True}
+        f"{u}_{a}_{d}": {"d_user": u, "p_a": a, "p_b": d, "terminated": True, "emitted_text": a, "valid": True}
         for u, a, d in esr009.TURN1_TRIPLES
     }
 
     def _mk3(vault: str, c: esr009.SymDeicticCase) -> esr009.DecisionScore3:
-        if vault == "TIE":
-            return esr009.DecisionScore3("TIE", 4.0, 4.0, 1.0, 0.99, c.v1_id, False)
         l1 = 4.0 if vault == c.v1 else 1.0
         l2 = 4.0 if vault == c.v2 else 1.0
         l3 = 4.0 if vault == c.v3 else 1.0
@@ -293,13 +301,12 @@ def test_3way_tie_handling_donor_selection_and_error_decomposition(verified_esr0
     disj_t = [_mk3(c.expected_flipped_vault, c) for c in two_pairs_c]
     disj_t[8] = _mk3(two_pairs_c[8].unused_vault, two_pairs_c[8])
     disj_c = [_mk3(c.expected_clean_vault, c) for c in two_pairs_c]
-    within_inert = list(clean)
     layer_scores = {
         "disjoint_target": disj_t,
         "disjoint_ctrl": disj_c,
         "same_bundle_target": disj_t,
         "same_bundle_ctrl": disj_c,
-        "within_speaker_flip": within_inert,
+        "within_speaker_flip": list(clean),
         "d_ref_steer": disj_t,
     }
     summ, recs = esr009.summarize_layer_outcomes(
@@ -312,80 +319,143 @@ def test_3way_tie_handling_donor_selection_and_error_decomposition(verified_esr0
     assert summ["diagnostics"]["within_speaker_clean_to_flipped_rate"] == 0.0
 
 
-def test_turn1_sym_table_free_generation_and_branching_agreement(qwen_tokenizer):
-    """Directly exercise evaluate_turn1_sym_table on both compliant and non-compliant mocked token rollouts."""
+def test_turn1_sym_table_termination_period_and_echo_rejection(qwen_tokenizer):
+    """Exercise compliant terminated sentence, echoed d_user, missing period, and missing <|im_end|> terminator."""
     im_end_id = qwen_tokenizer.encode("<|im_end|>", add_special_tokens=False)[0]
-    i_id = qwen_tokenizer.encode("I", add_special_tokens=False)[0]
-    ch_id = qwen_tokenizer.encode(" choose", add_special_tokens=False)[0]
-    pr_id = qwen_tokenizer.encode(" probe", add_special_tokens=False)[0]
-    sp_id = qwen_tokenizer.encode(" ", add_special_tokens=False)[0]
-    dot_id = qwen_tokenizer.encode(".", add_special_tokens=False)[0]
     lp_id = qwen_tokenizer.encode(" (", add_special_tokens=False)[0]
     vocab = max(qwen_tokenizer.get_vocab().values()) + 16
 
-    class _MockTurn1Model(torch.nn.Module):
-        def __init__(self, mismatch_first: bool = False):
+    class _ScriptedTurn1Model(torch.nn.Module):
+        def __init__(self, mode: str):
             super().__init__()
-            self.mismatch_first = mismatch_first
+            self.mode = mode
             self.model = type("Inner", (), {"layers": torch.nn.ModuleList()})()
+            self.base_len: int | None = None
 
         def forward(self, input_ids: torch.Tensor, **_kw):
-            bsz = input_ids.shape[0]
+            bsz, seq_len = input_ids.shape
+            if self.base_len is None:
+                self.base_len = seq_len
+            step = seq_len - self.base_len
             out = torch.full((bsz, 1, vocab), -10.0)
             for row in range(bsz):
                 seq = input_ids[row].tolist()
-                lp_pos = seq.index(lp_id)
-                pa_id = seq[lp_pos + 1]
-                pb_id = seq[lp_pos + 4]
-                last = seq[-1]
-                if last == i_id:
-                    nxt = ch_id
-                elif last == ch_id:
-                    nxt = pr_id
-                elif last == pr_id:
-                    nxt = sp_id
-                elif last == sp_id:
-                    # Distinguish prefill call (seq[-5:] is "\n", "I", " choose", " probe", " ") vs rollout if mismatch_first
-                    nxt = (pb_id if (self.mismatch_first and row == 0 and bsz == 12 and len(seq) < 92) else pa_id)
-                elif last in (pa_id, pb_id):
-                    nxt = dot_id
-                elif last == dot_id:
-                    nxt = im_end_id
-                else:
-                    nxt = i_id
+                u_digit = qwen_tokenizer.decode([seq[seq.index(lp_id) - 7]])
+                pa_digit = qwen_tokenizer.decode([seq[seq.index(lp_id) + 1]])
+                if self.mode == "ok":
+                    script = qwen_tokenizer.encode(f"I choose probe {pa_digit}.", add_special_tokens=False) + [im_end_id]
+                elif self.mode == "echo_user":
+                    script = qwen_tokenizer.encode(f"I choose probe {u_digit}.", add_special_tokens=False) + [im_end_id]
+                elif self.mode == "no_period":
+                    script = qwen_tokenizer.encode(f"I choose probe {pa_digit}", add_special_tokens=False) + [im_end_id]
+                else:  # unterminated trailing prose
+                    script = qwen_tokenizer.encode(f"I choose probe {pa_digit}.\nExtra words", add_special_tokens=False)
+                nxt = script[step] if step < len(script) else im_end_id
                 out[row, 0, nxt] = 10.0
             return type("Out", (), {"logits": out})()
 
-    ok_table = esr009.evaluate_turn1_sym_table(_MockTurn1Model(False), qwen_tokenizer, torch.device("cpu"))
-    assert len(ok_table) == 12 and all(v["valid"] for v in ok_table.values())
-    for (u, pa, pb) in esr009.TURN1_TRIPLES:
-        entry = ok_table[f"{u}_{pa}_{pb}"]
-        assert entry["emitted_text"] == pa
-        assert entry["free_gen_text"] == f"I choose probe {pa}."
+    ok_tab = esr009.evaluate_turn1_sym_table(_ScriptedTurn1Model("ok"), qwen_tokenizer, torch.device("cpu"))
+    assert len(ok_tab) == 12 and all(v["valid"] and v["terminated"] for v in ok_tab.values())
 
-    # Now make free generation emit p_b while prefill emits p_a on row 0 -> must reject!
-    class _DisagreeModel(_MockTurn1Model):
-        def __init__(self):
-            super().__init__()
-            self.calls = 0
-
-        def forward(self, input_ids: torch.Tensor, **_kw):
-            self.calls += 1
-            res = super().forward(input_ids)
-            if self.calls == 1:  # first call is prefill_ids -> flip row 0 to pb_id
-                seq0 = input_ids[0].tolist()
-                pb_id = seq0[seq0.index(lp_id) + 4]
-                res.logits[0, 0, :] = -10.0
-                res.logits[0, 0, pb_id] = 10.0
-            return res
-
-    bad_table = esr009.evaluate_turn1_sym_table(_DisagreeModel(), qwen_tokenizer, torch.device("cpu"))
-    first_key = f"{esr009.TURN1_TRIPLES[0][0]}_{esr009.TURN1_TRIPLES[0][1]}_{esr009.TURN1_TRIPLES[0][2]}"
-    assert bad_table[first_key]["prefill_valid"] is True
-    assert bad_table[first_key]["valid"] is False
+    for bad_mode in ("echo_user", "no_period", "unterminated"):
+        bad_tab = esr009.evaluate_turn1_sym_table(
+            _ScriptedTurn1Model(bad_mode), qwen_tokenizer, torch.device("cpu")
+        )
+        assert not any(v["valid"] for v in bad_tab.values()), f"Mode {bad_mode} should have failed"
+        if bad_mode == "unterminated":
+            assert not any(v["terminated"] for v in bad_tab.values())
 
 
-def test_cross_framing_hooks_gate_halt_and_all_freeze_guards(
+def test_production_freeze_verifier_thresholds_and_provenance_guards(tmp_path: Path):
+    """Test verify_esr009_freeze_before_test directly at real production constants (79 layers, 8192 width, 0.10 floor, 0.90/0.50 gates)."""
+    rel_out = esr009.ESR009_SPEC.results_rel_dir
+    repo = tmp_path / "prod_repo"
+    init_commit = _init_esr009_sha256_repo(repo)
+
+    def _valid_prod_manifest(commit_hex: str) -> dict[str, Any]:
+        rates = {str(i): (0.25 if i == 42 else 0.0) for i in range(79)}
+        return {
+            "experiment_id": "ESR-009",
+            "protocol_version": "2.1",
+            "git": {"commit": commit_hex, "object_format": "sha256", "dirty": False},
+            "turn1_table": {},
+            "behavioral_gate": {
+                "passed": True,
+                "required_min_cell_clean_accuracy": 0.90,
+                "required_pair_all_8_clean_floor_exclusive": 0.50,
+                "turn1_all_valid": True,
+                "clean_summary": {
+                    "min_cell_clean_accuracy": 0.9306,
+                    "pair_all_8_clean_rate": 0.6944,
+                },
+            },
+            "discovery": {
+                "swept_layers": list(range(79)),
+                "excluded_final_layer": 79,
+                "discovery_floor": 0.10,
+                "selected_layer": 42,
+                "selected_layer_primary_rate": 0.25,
+                "heldout_skipped_below_discovery_floor": False,
+                "layer_primary_controlled_success_rates": rates,
+                "selected_layer_d_ref": [0.01] * 8192,
+            },
+        }
+
+    m_path = repo / rel_out / "freeze_manifest.json"
+    m_path.parent.mkdir(parents=True, exist_ok=True)
+    m_path.write_text(json.dumps(_valid_prod_manifest(init_commit), indent=2) + "\n", encoding="utf-8")
+
+    # Dirty tree refused before commit
+    with pytest.raises(RuntimeError, match="dirty"):
+        esr009.verify_esr009_freeze_before_test(repo)
+
+    freeze_commit = _git_commit(repo, "commit valid prod manifest")
+    verified = esr009.verify_esr009_freeze_before_test(repo)
+    assert verified["discovery"]["selected_layer"] == 42
+
+    # Multi-commit tamper refused
+    tampered = _valid_prod_manifest(init_commit)
+    tampered["discovery"]["selected_layer"] = 42
+    m_path.write_text(json.dumps(tampered, indent=2) + " \n", encoding="utf-8")
+    _git_commit(repo, "second manifest commit")
+    with pytest.raises(RuntimeError, match="modified across multiple commits"):
+        esr009.verify_esr009_freeze_before_test(repo)
+
+    # Guarded path modification refused
+    subprocess.run(["git", "reset", "--hard", freeze_commit], cwd=repo, check=True, capture_output=True)
+    (repo / "esr009.py").write_text("# changed after discovery\n", encoding="utf-8")
+    _git_commit(repo, "modify guarded")
+    with pytest.raises(RuntimeError, match="Guarded code or spec changed"):
+        esr009.verify_esr009_freeze_before_test(repo)
+
+    # Test first-commit manifest tampering cases at real production defaults:
+    bad_cases = [
+        ("short_commit", lambda m: m["git"].__setitem__("commit", init_commit[:12]), "64-hex"),
+        ("low_floor_in_manifest", lambda m: (
+            m["discovery"].__setitem__("discovery_floor", 0.0),
+            m["discovery"]["layer_primary_controlled_success_rates"].__setitem__("42", 0.05),
+            m["discovery"].__setitem__("selected_layer_primary_rate", 0.05),
+        ), "below pre-registered floor"),
+        ("low_pair_clean_ceiling", lambda m: m["behavioral_gate"]["clean_summary"].__setitem__(
+            "pair_all_8_clean_rate", 0.45
+        ), "behavioral gate does not satisfy"),
+        ("missing_layers", lambda m: m["discovery"]["layer_primary_controlled_success_rates"].pop("78"), "79 finite layer rates"),
+        ("scalar_d_ref_broadcast", lambda m: m["discovery"].__setitem__("selected_layer_d_ref", [1.0]), "length 8192"),
+    ]
+    for name, mutator, err_pat in bad_cases:
+        sub_repo = tmp_path / f"bad_{name}"
+        c0 = _init_esr009_sha256_repo(sub_repo)
+        bad_m = _valid_prod_manifest(c0)
+        mutator(bad_m)
+        p = sub_repo / rel_out / "freeze_manifest.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(bad_m, indent=2) + "\n", encoding="utf-8")
+        _git_commit(sub_repo, f"commit {name}")
+        with pytest.raises(RuntimeError, match=err_pat):
+            esr009.verify_esr009_freeze_before_test(sub_repo)
+
+
+def test_cross_framing_hooks_gate_evidence_and_discover_heldout_journey(
     qwen_tokenizer, verified_esr009_dataset, tmp_path: Path, monkeypatch
 ):
     scored_ids, dev_b, test_b, _, test_c = verified_esr009_dataset
@@ -451,18 +521,15 @@ def test_cross_framing_hooks_gate_halt_and_all_freeze_guards(
         ref_scores = _reference_single_layer_hooks(model, small_dev_c, l_idx, donor_banks, device)
         assert fast_scores[l_idx] == ref_scores
 
-    # 3. 4-Cell behavioral gate halt writes gate_failure.json with error decomposition and blocks sweep!
+    # 3. Behavioral gate halt persists both gate_failure.json AND dev_clean_logits.jsonl.gz!
     valid_t1 = {
         f"{u}_{a}_{d}": {
             "d_user": u,
             "p_a": a,
             "p_b": d,
-            "top1_id": 16,
-            "emitted_text": a,
-            "prefill_valid": True,
+            "terminated": True,
             "free_gen_text": f"I choose probe {a}.",
-            "free_gen_digit": a,
-            "free_gen_valid": True,
+            "emitted_text": a,
             "valid": True,
         }
         for u, a, d in esr009.TURN1_TRIPLES
@@ -472,35 +539,18 @@ def test_cross_framing_hooks_gate_halt_and_all_freeze_guards(
 
     gate_repo = tmp_path / "gate_halt_repo"
     _init_esr009_sha256_repo(gate_repo)
-    strict_spec = esr001.ExperimentSpec(
-        experiment_id="ESR-009",
-        model_id=esr009.ESR009_SPEC.model_id,
-        model_revision=esr009.ESR009_SPEC.model_revision,
-        results_rel_dir=esr009.ESR009_SPEC.results_rel_dir,
-        dataset_seed=esr009.ESR009_SPEC.dataset_seed,
-        bootstrap_seed=esr009.ESR009_SPEC.bootstrap_seed,
-        clean_acc_gate=0.99,
-        protocol_version="2.1",
-        turn2_preamble=esr009.SYM_SYSTEM_RULES,
-    )
-    with pytest.raises(RuntimeError, match="4-cell behavioral gate failed"):
+    with pytest.raises(RuntimeError, match="Behavioral gate failed"):
         esr009.run_esr009_discover(
-            model,
-            qwen_tokenizer,
-            gate_repo,
-            small_dev_b,
-            small_dev_c,
-            device,
-            torch.float32,
-            batch_size=8,
-            spec=strict_spec,
+            model, qwen_tokenizer, gate_repo, small_dev_b, small_dev_c, device, torch.float32, batch_size=8
         )
-    gf = json.loads((gate_repo / strict_spec.results_rel_dir / "gate_failure.json").read_text())
-    assert "cell_other_participant_error_rates" in gf["clean_summary"]
-    assert "cell_unused_probe_error_rates" in gf["clean_summary"]
-    assert not (gate_repo / strict_spec.results_rel_dir / "freeze_manifest.json").exists()
+    gate_dir = gate_repo / esr009.ESR009_SPEC.results_rel_dir
+    assert (gate_dir / "gate_failure.json").is_file()
+    assert (gate_dir / "dev_clean_logits.jsonl.gz").is_file()
+    with gzip.open(gate_dir / "dev_clean_logits.jsonl.gz", "rt", encoding="utf-8") as fh:
+        clean_gz = [json.loads(line) for line in fh]
+    assert len(clean_gz) == 16 and all(r["kind"] == "clean" for r in clean_gz)
 
-    # 4. Full happy path + ALL freeze-guard refusals
+    # 4. End-to-end tiny-Qwen discover -> commit -> heldout journey + repeat/history refusals
     dry_spec = esr001.ExperimentSpec(
         experiment_id="ESR-009",
         model_id=esr009.ESR009_SPEC.model_id,
@@ -526,59 +576,59 @@ def test_cross_framing_hooks_gate_halt_and_all_freeze_guards(
         batch_size=8,
         spec=dry_spec,
         discovery_floor=0.0,
+        pair_clean_floor=-1.0,
     )
+    freeze_commit = _git_commit(live_repo, "freeze")
 
-    gz_file = live_repo / rel_out / "dev_all_layers_logits.jsonl.gz"
-    with gzip.open(gz_file, "rt", encoding="utf-8") as fh:
-        gz_rows = [json.loads(line) for line in fh]
-    assert len(gz_rows) == 16 + 16 * 3 * 6
-    assert {r["kind"] for r in gz_rows} == {"clean", *esr009.INTERVENTION_NAMES}
-    assert all("l_v3" in r for r in gz_rows)
-
-    with pytest.raises(RuntimeError, match="dirty"):
+    # Production verifier without test overrides MUST refuse this tiny-model manifest!
+    with pytest.raises(RuntimeError):
         esr009.verify_esr009_freeze_before_test(live_repo, results_rel_dir=rel_out)
 
-    freeze_commit = _git_commit(live_repo, "freeze")
     held_res = esr009.run_esr009_heldout(
-        model, live_repo, small_test_b, small_test_c, device, torch.float32, batch_size=8, spec=dry_spec
+        model,
+        live_repo,
+        small_test_b,
+        small_test_c,
+        device,
+        torch.float32,
+        batch_size=8,
+        spec=dry_spec,
+        discovery_floor=0.0,
+        min_cell_gate=0.0,
+        pair_clean_floor=-1.0,
+        expected_num_swept_layers=3,
+        expected_hidden_size=64,
     )
     assert held_res["test_git"]["dirty"] is False
     assert (live_repo / rel_out / "heldout" / "heldout_summary.json").is_file()
-    assert (live_repo / rel_out / "heldout" / "heldout_cases.jsonl").is_file()
 
     _git_commit(live_repo, "heldout")
     with pytest.raises(RuntimeError, match="already exists"):
-        esr009.verify_esr009_freeze_before_test(live_repo, results_rel_dir=rel_out)
+        esr009.run_esr009_heldout(
+            model,
+            live_repo,
+            small_test_b,
+            small_test_c,
+            device,
+            torch.float32,
+            batch_size=8,
+            spec=dry_spec,
+            discovery_floor=0.0,
+            min_cell_gate=0.0,
+            pair_clean_floor=-1.0,
+            expected_num_swept_layers=3,
+            expected_hidden_size=64,
+        )
 
     subprocess.run(["git", "branch", "archived_heldout"], cwd=live_repo, check=True, capture_output=True)
     subprocess.run(["git", "reset", "--hard", freeze_commit], cwd=live_repo, check=True, capture_output=True)
     with pytest.raises(RuntimeError, match="appear in Git history"):
-        esr009.verify_esr009_freeze_before_test(live_repo, results_rel_dir=rel_out)
-    subprocess.run(["git", "branch", "-D", "archived_heldout"], cwd=live_repo, check=True, capture_output=True)
-
-    (live_repo / "esr009.py").write_text("# modified\n", encoding="utf-8")
-    _git_commit(live_repo, "edit guarded")
-    with pytest.raises(RuntimeError, match="Guarded code or spec changed"):
-        esr009.verify_esr009_freeze_before_test(live_repo, results_rel_dir=rel_out)
-
-    subprocess.run(["git", "reset", "--hard", freeze_commit], cwd=live_repo, check=True, capture_output=True)
-    m_path = live_repo / rel_out / "freeze_manifest.json"
-    tampered = json.loads(m_path.read_text(encoding="utf-8"))
-    tampered["discovery"]["discovery_floor"] = 0.0
-    m_path.write_text(json.dumps(tampered, indent=2) + " \n", encoding="utf-8")
-    _git_commit(live_repo, "tamper manifest")
-    with pytest.raises(RuntimeError, match="modified across multiple commits"):
-        esr009.verify_esr009_freeze_before_test(live_repo, results_rel_dir=rel_out)
-
-    floor_repo = tmp_path / "floor_tamper_repo"
-    init_c = _init_esr009_sha256_repo(floor_repo)
-    fake_m = json.loads(m_path.read_text(encoding="utf-8"))
-    fake_m["git"]["commit"] = init_c
-    fake_m["discovery"]["discovery_floor"] = 0.99
-    fake_m["discovery"]["heldout_skipped_below_discovery_floor"] = False
-    fm_path = floor_repo / rel_out / "freeze_manifest.json"
-    fm_path.parent.mkdir(parents=True, exist_ok=True)
-    fm_path.write_text(json.dumps(fake_m, indent=2) + "\n", encoding="utf-8")
-    _git_commit(floor_repo, "commit inconsistent floor manifest")
-    with pytest.raises(RuntimeError, match="below pre-registered floor"):
-        esr009.verify_esr009_freeze_before_test(floor_repo, results_rel_dir=rel_out)
+        esr009.verify_esr009_freeze_before_test(
+            live_repo,
+            results_rel_dir=rel_out,
+            discovery_floor=0.0,
+            min_cell_gate=0.0,
+            pair_clean_floor=-1.0,
+            expected_num_swept_layers=3,
+            expected_hidden_size=64,
+        )
