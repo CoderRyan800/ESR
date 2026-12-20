@@ -127,6 +127,6 @@
   },
   "smoke_clean_accuracy": 0.78125,
   "smoke_mean_candidate_prob_mass": 0.9999513141810894,
-  "smoke_elapsed_seconds": 256.9410892950001,
+  "smoke_elapsed_seconds": 257.427538312,
   "passed": true
 }

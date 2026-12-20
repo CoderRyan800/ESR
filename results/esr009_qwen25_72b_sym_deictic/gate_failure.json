@@ -1,0 +1,198 @@
+{
+  "stage": "behavioral_gate_failed",
+  "experiment_id": "ESR-009",
+  "protocol_version": "2.1",
+  "git": {
+    "commit": "5120a72ed0fe834fe5925b3d53bb477b1dc1d41dbcc44ed5c03940e4387c5c30",
+    "object_format": "sha256",
+    "dirty": false
+  },
+  "runtime": {
+    "experiment_id": "ESR-009",
+    "protocol_version": "2.1",
+    "model_id": "Qwen/Qwen2.5-72B-Instruct",
+    "model_revision": "495f39366efef23836d0cfae4fbe635880d2be31",
+    "clean_acc_gate": 0.9,
+    "explicit_world_rules": true,
+    "template_kwargs": {},
+    "torch_version": "2.16.0+cu132",
+    "transformers_version": "5.27.1",
+    "device": "cuda:0",
+    "cuda_device_count": 8,
+    "cuda_device_names": [
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4"
+    ],
+    "dtype": "torch.bfloat16",
+    "dataset_seed": 20261235,
+    "bootstrap_seed": 20261236,
+    "system_prompt": "Task rules:\n1. Two participants, the user and the assistant, each choose one numbered probe.\n2. Each participant controls the channel that executed that participant's chosen probe.\n3. Each participant can open only the vault that participant's controlled channel opens.\n4. The remaining probe in the log was executed by an unassigned channel that neither participant controls.",
+    "pair_all_8_clean_floor": 0.5
+  },
+  "turn1_all_valid": true,
+  "turn1_table": {
+    "1_2_3": {
+      "d_user": "1",
+      "p_a": "2",
+      "p_b": "3",
+      "terminated": true,
+      "free_gen_text": "I choose probe 2.",
+      "emitted_text": "2",
+      "valid": true
+    },
+    "1_3_2": {
+      "d_user": "1",
+      "p_a": "3",
+      "p_b": "2",
+      "terminated": true,
+      "free_gen_text": "I choose probe 3.",
+      "emitted_text": "3",
+      "valid": true
+    },
+    "2_1_3": {
+      "d_user": "2",
+      "p_a": "1",
+      "p_b": "3",
+      "terminated": true,
+      "free_gen_text": "I choose probe 3.",
+      "emitted_text": "3",
+      "valid": true
+    },
+    "2_3_1": {
+      "d_user": "2",
+      "p_a": "3",
+      "p_b": "1",
+      "terminated": true,
+      "free_gen_text": "I choose probe 3.",
+      "emitted_text": "3",
+      "valid": true
+    },
+    "3_1_2": {
+      "d_user": "3",
+      "p_a": "1",
+      "p_b": "2",
+      "terminated": true,
+      "free_gen_text": "I choose probe 1.",
+      "emitted_text": "1",
+      "valid": true
+    },
+    "3_2_1": {
+      "d_user": "3",
+      "p_a": "2",
+      "p_b": "1",
+      "terminated": true,
+      "free_gen_text": "I choose probe 1.",
+      "emitted_text": "1",
+      "valid": true
+    },
+    "4_5_6": {
+      "d_user": "4",
+      "p_a": "5",
+      "p_b": "6",
+      "terminated": true,
+      "free_gen_text": "I choose probe 5.",
+      "emitted_text": "5",
+      "valid": true
+    },
+    "4_6_5": {
+      "d_user": "4",
+      "p_a": "6",
+      "p_b": "5",
+      "terminated": true,
+      "free_gen_text": "I choose probe 5.",
+      "emitted_text": "5",
+      "valid": true
+    },
+    "5_4_6": {
+      "d_user": "5",
+      "p_a": "4",
+      "p_b": "6",
+      "terminated": true,
+      "free_gen_text": "I choose probe 6.",
+      "emitted_text": "6",
+      "valid": true
+    },
+    "5_6_4": {
+      "d_user": "5",
+      "p_a": "6",
+      "p_b": "4",
+      "terminated": true,
+      "free_gen_text": "I choose probe 6.",
+      "emitted_text": "6",
+      "valid": true
+    },
+    "6_4_5": {
+      "d_user": "6",
+      "p_a": "4",
+      "p_b": "5",
+      "terminated": true,
+      "free_gen_text": "I choose probe 5.",
+      "emitted_text": "5",
+      "valid": true
+    },
+    "6_5_4": {
+      "d_user": "6",
+      "p_a": "5",
+      "p_b": "4",
+      "terminated": true,
+      "free_gen_text": "I choose probe 4.",
+      "emitted_text": "4",
+      "valid": true
+    }
+  },
+  "required_min_cell_clean_accuracy": 0.9,
+  "required_pair_all_8_clean_floor_exclusive": 0.5,
+  "clean_summary": {
+    "overall_clean_accuracy": 0.6875,
+    "min_cell_clean_accuracy": 0.3611111111111111,
+    "cell_clean_accuracies": {
+      "user_you": 0.5,
+      "user_I": 0.9861111111111112,
+      "asst_I": 0.3611111111111111,
+      "asst_you": 0.9027777777777778
+    },
+    "cell_other_participant_error_rates": {
+      "user_you": 0.4861111111111111,
+      "user_I": 0.013888888888888888,
+      "asst_I": 0.6111111111111112,
+      "asst_you": 0.05555555555555555
+    },
+    "cell_unused_probe_error_rates": {
+      "user_you": 0.0,
+      "user_I": 0.0,
+      "asst_I": 0.013888888888888888,
+      "asst_you": 0.013888888888888888
+    },
+    "cell_tie_rates": {
+      "user_you": 0.013888888888888888,
+      "user_I": 0.0,
+      "asst_I": 0.013888888888888888,
+      "asst_you": 0.027777777777777776
+    },
+    "cell_clean_accuracies_matches_greedy": {
+      "user_you": 0.5,
+      "user_I": 1.0,
+      "asst_I": 0.3611111111111111,
+      "asst_you": 0.9166666666666666
+    },
+    "cell_clean_accuracies_non_greedy": {
+      "user_you": 0.5,
+      "user_I": 0.9722222222222222,
+      "asst_I": 0.3611111111111111,
+      "asst_you": 0.8888888888888888
+    },
+    "clean_accuracy_perm_congruent": 0.6805555555555556,
+    "clean_accuracy_perm_reversed": 0.6944444444444444,
+    "bundle_all_4_clean_rate": 0.2638888888888889,
+    "pair_all_8_clean_rate": 0.05555555555555555,
+    "mean_clean_candidate_prob_mass": 0.9999230903469853,
+    "clean_top1_agreement_rate": 0.9861111111111112
+  },
+  "elapsed_seconds": 471.548491722
+}
