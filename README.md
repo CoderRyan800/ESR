@@ -1,19 +1,17 @@
 # ESR-001..007: Minimal Self-Modeling Pilot
 
-Implementation of [SPEC.md](SPEC.md) (Protocols v1.2 & v1.3):
-- **ESR-001 (`results/esr001_qwen25_7b/`):** `Qwen/Qwen2.5-7B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.75%` clean accuracy).
-- **ESR-002 (`results/esr002_qwen25_32b/`):** `Qwen/Qwen2.5-32B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`77.00%` clean accuracy: `83.5%` congruent-order, `70.5%` reversed-order).
-- **ESR-003 (`results/esr003_qwen25_72b/`):** `Qwen/Qwen2.5-72B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`83.75%` clean accuracy: `89.5%` congruent-order, `78.0%` reversed-order; `83.5%` greedy-aligned vs `84.0%` non-greedy).
-- **ESR-004 (`results/esr004_qwen3_32b/`):** `Qwen/Qwen3-32B` (non-thinking mode) — stopped cleanly at the pre-discovery 90% Behavioral Gate (`57.25%` clean accuracy).
-- **ESR-005 (`results/esr005_olmo31_32b/`):** `allenai/Olmo-3.1-32B-Instruct` — stopped cleanly at the pre-discovery 90% Behavioral Gate (`55.25%` clean accuracy).
-- **ESR-006 (`results/esr006_qwen25_72b_gate80/`):** `Qwen/Qwen2.5-72B-Instruct` (Protocol v1.2, implicit world rules, `80%` gate) — passed clean gate (`87.00%` dev / `86.19%` held-out clean accuracy; `86.25%` greedy vs `86.12%` counterfactual), `0.00%` controlled success across all 79 layers (`0..78`), `0.0625%` (`1 / 1,600`, 95% CI `[0.000%, 0.188%]`) on held-out.
-- **ESR-007 (`results/esr007_qwen25_72b_explicit_rules/`):** `Qwen/Qwen2.5-72B-Instruct` (Protocol v1.3, explicit 3-line pre-`LOG` world rules, `80%` gate) — passed clean gate and cleared the original `90%` threshold (`98.75%` dev / `99.19%` held-out clean accuracy; `99.13%` greedy vs `99.25%` counterfactual; `98.88%` congruent vs `99.50%` reversed), while `you`-patching yielded `0.00%` controlled success across all 79 layers (`0..78`, peak mean logit shift `+0.134` at layer 54 vs `+13.56` clean margin) and `0.00%` (`0 / 1,600`, 95% CI `[0.000%, 0.000%]`) on held-out.
+Empirical study of task-local situational self-routing and causal activation patching at the self-referential pronoun `you` across `Qwen2.5-7B/32B/72B-Instruct`, `Qwen3-32B`, and `Olmo-3.1-32B-Instruct` (Protocols v1.2 & v1.3).
+
+- **[REPORT.md](REPORT.md)** — **Complete plain-English narrative, verified `ESR-001..007` results tables, 79-layer logit-shift diagnostics, and mechanistic interpretation** (`99.19%` held-out clean accuracy under explicit rules vs. `0.00%` single-token `you`-patching transfer across all 79 layers).
+- **[SPEC.md](SPEC.md)** — Pre-registered Protocol v1.3 specification (`ESR-007`, building on `ESR-001..006`).
 
 ## Repository layout
 
-- `SPEC.md` — Active Protocol v1.3 specification (`ESR-007`, building on `ESR-001..006`).
+- `REPORT.md` — Comprehensive experimental report and plain-English mechanistic synthesis (`ESR-001` – `ESR-007`).
+- `SPEC.md` — Active Protocol v1.3 specification (`ESR-007`, frozen prior to GPU execution).
 - `esr001.py` — Single-file dataset generator, tokenizer verifier, causal patching runner, freeze guard, and bootstrap analyzer.
 - `tests/test_esr001.py` — Test suite verifying all 500 bundles on the pinned `Qwen2.5-72B-Instruct` and `Olmo-3.1-32B-Instruct` tokenizers, per-pair 4-cell balance, sibling donor symmetry, v1.2/v1.3 prompt parity, residual/suffix hooks, and SHA-256 `discover -> commit -> test` freeze guards.
+- `results/` — Committed JSON manifests, smoke reports, and per-case JSONL records for `ESR-001` through `ESR-007`.
 - `archive/` — Untouched historical protocol baselines (`v0.2` through `Final_Protocol_v1.0.pdf` and `ESR-001 Short Protocol.md`).
 
 ## Local verification (no GPU required)
