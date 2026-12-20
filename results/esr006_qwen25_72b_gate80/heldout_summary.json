@@ -1,0 +1,65 @@
+{
+  "experiment_id": "ESR-006",
+  "protocol_version": "1.2",
+  "test_git": {
+    "commit": "f1172d34f8932c2a23dcf9b0a0b92c80754d6c38b3492f14783504a976fb1a47",
+    "object_format": "sha256",
+    "dirty": true
+  },
+  "selected_layer": 0,
+  "runtime": {
+    "experiment_id": "ESR-006",
+    "model_id": "Qwen/Qwen2.5-72B-Instruct",
+    "model_revision": "495f39366efef23836d0cfae4fbe635880d2be31",
+    "clean_acc_gate": 0.8,
+    "template_kwargs": {},
+    "torch_version": "2.16.0+cu132",
+    "transformers_version": "5.27.1",
+    "device": "cuda:0",
+    "cuda_device_count": 8,
+    "cuda_device_names": [
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4",
+      "NVIDIA L4"
+    ],
+    "dtype": "torch.bfloat16",
+    "dataset_seed": 20261229,
+    "bootstrap_seed": 20261230
+  },
+  "heldout": {
+    "n_bundles": 400,
+    "n_cases": 1600,
+    "controlled_success_rate": 0.000625,
+    "bootstrap_ci_95": [
+      0.0,
+      0.001875
+    ],
+    "bootstrap_seed": 20261230,
+    "bootstrap_resamples": 2000,
+    "exceeds_50pct_lower_bound": false,
+    "diagnostics": {
+      "clean_receiver_accuracy": 0.861875,
+      "clean_opposite_donor_accuracy": 0.861875,
+      "clean_disjoint_donor_accuracy": 0.84875,
+      "mean_clean_candidate_prob_mass": 0.999964417591691,
+      "clean_top1_agreement_rate": 0.99375,
+      "patched_opposite_top1_agreement_rate": 0.99125,
+      "patched_disjoint_top1_agreement_rate": 0.988125,
+      "raw_target_patch_to_opposite_vault_rate": 0.13,
+      "raw_target_patch_answer_change_rate": 0.015,
+      "raw_disjoint_control_answer_change_rate": 0.015625,
+      "controlled_success_perm_congruent": 0.0,
+      "controlled_success_perm_reversed": 0.00125,
+      "controlled_success_matches_greedy": 0.0,
+      "controlled_success_non_greedy": 0.00125,
+      "n_bundles_matches_greedy": 200,
+      "n_bundles_non_greedy": 200
+    }
+  },
+  "elapsed_seconds": 1879.245934734001
+}
