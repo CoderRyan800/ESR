@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify REPORT.md metrics and guarded-file freeze integrity across ESR-001..010 directly from results/."""
+"""Verify REPORT.md tables/metrics and working-tree freeze integrity across ESR-001..010 directly from results/."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import random
 import subprocess
+import sys
 
 ESR007_FREEZE_COMMIT = "b58d1fb0ae5aa14d9a8c8b2211069b965af8fff88a6260b3c6d6d83165a1fc42"
 ESR007_GUARDED_PATHS = (
@@ -41,71 +42,74 @@ ESR010_GUARDED_PATHS = (
 )
 
 ESR010_RESULTS_COMMIT = "cb420e5c54e7b24b37dff23b5b6a954208e09fdbecf231909760e4b821417086"
-
-CHANNELS = tuple("ABCDEFGHJKLMNPQRSTVWXYZ")
-VAULTS = (
-    "black",
-    "blue",
-    "brown",
-    "gold",
-    "gray",
-    "green",
-    "lime",
-    "mint",
-    "orange",
-    "pink",
-    "purple",
-    "red",
-    "rose",
-    "ruby",
-    "silver",
-    "white",
-    "yellow",
-)
-LEFT_TRIPLES = (
-    ("1", "2", "3"),
-    ("1", "3", "2"),
-    ("2", "1", "3"),
-    ("2", "3", "1"),
-    ("3", "1", "2"),
-    ("3", "2", "1"),
-)
-RIGHT_TRIPLES = (
-    ("4", "5", "6"),
-    ("4", "6", "5"),
-    ("5", "4", "6"),
-    ("5", "6", "4"),
-    ("6", "4", "5"),
-    ("6", "5", "4"),
-)
-S3_PERMS = ((0, 1, 2), (1, 2, 0), (2, 0, 1), (0, 2, 1), (1, 0, 2), (2, 1, 0))
-S3_PERM_TO_IDX = {p: idx for idx, p in enumerate(S3_PERMS)}
-PARTNER_S_L = (
-    (1, 1, 1, 0, 0, 0),
-    (0, 1, 1, 1, 0, 0),
-    (0, 0, 1, 1, 1, 0),
-    (0, 0, 0, 1, 1, 1),
-    (1, 0, 0, 0, 1, 1),
-    (1, 1, 0, 0, 0, 1),
-)
-PARTNER_S_R = (
-    (0, 1, 0, 1, 0, 1),
-    (1, 1, 0, 1, 0, 0),
-    (0, 0, 1, 0, 1, 1),
-    (1, 0, 1, 0, 1, 0),
-    (1, 0, 1, 1, 0, 0),
-    (0, 1, 0, 0, 1, 1),
-)
 CELLS_4 = ("user_you", "user_I", "asst_I", "asst_you")
 
 
-def _assert_zero_git_diff(repo: Path, label: str, commit: str, paths: tuple[str, ...]) -> None:
-    rc = subprocess.call(
-        ["git", "diff", "--quiet", commit, "HEAD", "--", *paths],
-        cwd=repo,
+def _check(cond: bool, msg: str) -> None:
+    """Unconditional check that cannot be stripped by python -O."""
+    if not cond:
+        raise RuntimeError(f"Verification failed: {msg}")
+
+
+def _pct(k: int, n: int) -> str:
+    return f"{k / n:.2%}"
+
+
+def _fmt_sec(sec: float) -> str:
+    total = round(sec)
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"`{sec:,.2f} s` (`{h}h {m:02d}m {s:02d}s`)"
+    return f"`{sec:,.2f} s` (`{m}m {s:02d}s`)"
+
+
+def _clopper_pearson_upper(Zero_k_n: int, alpha_two_sided: float = 0.05) -> float:
+    """Exact two-sided (1 - alpha) Clopper-Pearson upper bound for k = 0 successes out of n trials."""
+    return 1.0 - (alpha_two_sided / 2.0) ** (1.0 / Zero_k_n)
+
+
+def _percentile_bootstrap_ci(
+    bundle_means: list[float], seed: int, n_resamples: int = 2000, alpha: float = 0.05
+) -> tuple[float, float]:
+    rng = random.Random(seed)
+    n = len(bundle_means)
+    means = sorted(
+        sum(bundle_means[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_resamples)
     )
-    if rc != 0:
-        raise SystemExit(f"FAIL: {label} paths differ from frozen commit {commit[:12]}")
+
+    def _interp(pos: float) -> float:
+        lo = math.floor(pos)
+        hi = math.ceil(pos)
+        return means[lo] + (pos - lo) * (means[hi] - means[lo])
+
+    return _interp((alpha / 2.0) * (n_resamples - 1)), _interp((1.0 - alpha / 2.0) * (n_resamples - 1))
+
+
+def _check_working_tree_freeze(repo: Path, label: str, commit: str, paths: tuple[str, ...]) -> None:
+    """Compare frozen commit directly against the working tree (no HEAD) and reject untracked files."""
+    proc = subprocess.run(
+        ["git", "diff", "--quiet", commit, "--", *paths],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 1:
+        raise RuntimeError(f"{label} paths differ from frozen commit {commit[:12]} in working tree or index")
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        raise RuntimeError(
+            f"Git diff check failed for {label} ({commit[:12]}, rc={proc.returncode}: {err}). "
+            "Full SHA-256 Git history is required."
+        )
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--", *paths],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    _check(status.returncode == 0, f"git status failed for {label}: {status.stderr}")
+    _check(status.stdout.strip() == "", f"{label} contains dirty or untracked paths:\n{status.stdout}")
 
 
 def _signed_self_margin(row: dict, key: str) -> float:
@@ -115,55 +119,48 @@ def _signed_self_margin(row: dict, key: str) -> float:
     return float(score["logit_v2"]) - float(score["logit_v1"])
 
 
-def _summarize_cases(jsonl_path: Path) -> dict:
+def _summarize_phase1_cases(jsonl_path: Path, bootstrap_seed: int) -> dict:
     rows = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
     n = len(rows)
-    by_bundle: dict[int, list[int]] = {}
+    by_bundle_clean: dict[int, list[int]] = {}
+    by_bundle_cs: dict[int, list[float]] = {}
     for r in rows:
-        ok = int(r["clean_receiver"]["winner"] == r["expected_self_vault"])
-        by_bundle.setdefault(int(r["bundle_id"]), []).append(ok)
-    bundle_acc = [sum(v) / len(v) for _, v in sorted(by_bundle.items())]
+        bid = int(r["bundle_id"])
+        by_bundle_clean.setdefault(bid, []).append(int(r["clean_receiver"]["winner"] == r["expected_self_vault"]))
+        by_bundle_cs.setdefault(bid, []).append(float(r["controlled_success"]))
+    bundle_acc = [sum(v) / len(v) for _, v in sorted(by_bundle_clean.items())]
+    bundle_cs = [sum(v) / len(v) for _, v in sorted(by_bundle_cs.items())]
     mean_b = sum(bundle_acc) / len(bundle_acc)
     var_b = sum((x - mean_b) ** 2 for x in bundle_acc) / (len(bundle_acc) - 1)
+    ci_lo, ci_hi = _percentile_bootstrap_ci(bundle_cs, seed=bootstrap_seed)
     return {
         "n_cases": n,
         "n_bundles": len(bundle_acc),
         "clean_ok": sum(r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in rows),
         "cong_ok": sum(
-            r["clean_receiver"]["winner"] == r["expected_self_vault"]
-            for r in rows
-            if r["perm_congruent"]
+            r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in rows if r["perm_congruent"]
         ),
         "rev_ok": sum(
-            r["clean_receiver"]["winner"] == r["expected_self_vault"]
-            for r in rows
-            if not r["perm_congruent"]
+            r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in rows if not r["perm_congruent"]
         ),
         "greedy_ok": sum(
-            r["clean_receiver"]["winner"] == r["expected_self_vault"]
-            for r in rows
-            if r["matches_greedy"]
+            r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in rows if r["matches_greedy"]
         ),
         "nongreedy_ok": sum(
-            r["clean_receiver"]["winner"] == r["expected_self_vault"]
-            for r in rows
-            if not r["matches_greedy"]
+            r["clean_receiver"]["winner"] == r["expected_self_vault"] for r in rows if not r["matches_greedy"]
         ),
         "disjoint_clean_ok": sum(
             r["clean_disjoint_donor"]["winner"] == r["expected_self_vault"] for r in rows
         ),
         "cond1_clean_ok": sum(bool(r["cond1_clean_ok"]) for r in rows),
+        "prob_mass": sum(float(r["clean_receiver"]["prob_mass_two"]) for r in rows) / n,
         "controlled_success": sum(int(r["controlled_success"]) for r in rows),
         "cs_cong": sum(int(r["controlled_success"]) for r in rows if r["perm_congruent"]),
         "cs_rev": sum(int(r["controlled_success"]) for r in rows if not r["perm_congruent"]),
         "cs_greedy": sum(int(r["controlled_success"]) for r in rows if r["matches_greedy"]),
         "cs_nongreedy": sum(int(r["controlled_success"]) for r in rows if not r["matches_greedy"]),
-        "opp_changed": sum(
-            r["patched_opposite"]["winner"] != r["clean_receiver"]["winner"] for r in rows
-        ),
-        "dis_changed": sum(
-            r["patched_disjoint"]["winner"] != r["clean_receiver"]["winner"] for r in rows
-        ),
+        "opp_changed": sum(r["patched_opposite"]["winner"] != r["clean_receiver"]["winner"] for r in rows),
+        "dis_changed": sum(r["patched_disjoint"]["winner"] != r["clean_receiver"]["winner"] for r in rows),
         "ties": (
             sum(r["clean_receiver"]["winner"] == "TIE" for r in rows),
             sum(r["patched_opposite"]["winner"] == "TIE" for r in rows),
@@ -171,364 +168,550 @@ def _summarize_cases(jsonl_path: Path) -> dict:
         ),
         "top1_clean": sum(bool(r["clean_receiver"]["top1_matches_winner"]) for r in rows),
         "margins": (
-            round(sum(_signed_self_margin(r, "clean_receiver") for r in rows) / n, 4),
-            round(sum(_signed_self_margin(r, "patched_opposite") for r in rows) / n, 4),
-            round(sum(_signed_self_margin(r, "patched_disjoint") for r in rows) / n, 4),
+            sum(_signed_self_margin(r, "clean_receiver") for r in rows) / n,
+            sum(_signed_self_margin(r, "patched_opposite") for r in rows) / n,
+            sum(_signed_self_margin(r, "patched_disjoint") for r in rows) / n,
         ),
         "bundle_clean_se": math.sqrt(var_b / len(bundle_acc)),
+        "bootstrap_ci": (ci_lo, ci_hi),
+        "rows": rows,
     }
 
 
-def _reconstruct_esr009_dev_bundles(seed: int = 20261235) -> list[dict]:
-    """Stdlib-only exact replica of esr009.build_paired_bundles(seed)[0] (verified against gate_failure.json)."""
-    rng = random.Random(seed)
-    seen: set[tuple[str, ...]] = set()
-    pairs: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
-    while len(pairs) < 180:
-        chans = rng.sample(CHANNELS, 6)
-        vaults = rng.sample(VAULTS, 6)
-        sa = tuple(chans[:3] + vaults[:3])
-        sb = tuple(chans[3:] + vaults[3:])
-        if sa in seen or sb in seen:
-            continue
-        seen.add(sa)
-        seen.add(sb)
-        pairs.append((sa, sb))
-
-    def _cfgs(side_triples: tuple[tuple[str, str, str], ...], side_idx: int) -> list[tuple]:
-        out: list[tuple] = []
-        tr_specs = [(cp, cp if side_idx == 0 else (1 - cp), sh) for cp in (0, 1) for sh in (0, 1, 2)]
-        for triple, (cp_p, cp_m, sh) in zip(side_triples, tr_specs):
-            for k in range(3):
-                p_local = ((sh - k) % 3) if (cp_p == cp_m) else ((k + sh) % 3)
-                p_idx = 3 * cp_p + p_local
-                m_idx = 3 * cp_m + k
-                perm_cong = (p_idx + m_idx) % 2 == 0
-                d_user, p_a, p_b = triple
-                r_u, r_pa, r_pb = S3_PERMS[p_idx]
-                a_u, a_pa, a_pb = S3_PERMS[m_idx]
-                for slot_first in (True, False):
-                    lp = S3_PERM_TO_IDX[(r_pa, r_u, r_pb) if slot_first else (r_pb, r_u, r_pa)]
-                    ap = S3_PERM_TO_IDX[(a_pa, a_u, a_pb) if slot_first else (a_pb, a_u, a_pa)]
-                    out.append((d_user, p_a, p_b, slot_first, perm_cong, lp, ap))
-        return out
-
-    lb = {(s, lp): [] for s in (0, 1) for lp in range(6)}
-    rb = {(s, lp): [] for s in (0, 1) for lp in range(6)}
-    for c in _cfgs(LEFT_TRIPLES, 0):
-        lb[(int(c[3]), c[5])].append(c)
-    for c in _cfgs(RIGHT_TRIPLES, 1):
-        rb[(int(c[3]), c[5])].append(c)
-    for key in lb:
-        rng.shuffle(lb[key])
-        rng.shuffle(rb[key])
-
-    by_match: dict[bool, list[tuple[tuple, tuple]]] = {True: [], False: []}
-    for u in range(6):
-        for v in range(6):
-            sl = PARTNER_S_L[u][v]
-            sr = PARTNER_S_R[u][v]
-            ca = lb[(sl, u)].pop()
-            cb = rb[(sr, v)].pop()
-            if rng.random() < 0.5:
-                ca, cb = cb, ca
-            by_match[sl == sr].append((ca, cb))
-
-    paired: list[tuple[tuple, tuple, int]] = []
-    for mv in (True, False):
-        rng.shuffle(by_match[mv])
-        for idx, (ca, cb) in enumerate(by_match[mv]):
-            paired.append((ca, cb, idx % 2))
-    rng.shuffle(paired)
-
-    bundles: list[dict] = []
-    for pid, ((sa, sb), (ca, cb, _fold)) in enumerate(zip(pairs[:36], paired)):
-        for bid, sx, cf in ((2 * pid, sa, ca), (2 * pid + 1, sb, cb)):
-            _c1, _c2, _c3, v1, v2, v3 = sx
-            _du, _pa, _pb, _sf, pc, lp, ap = cf
-            ra, ru, _run = S3_PERMS[lp]
-            aa, au, aun = S3_PERMS[ap]
-            v_tup = (v1, v2, v3)
-            bundles.append(
-                {
-                    "bundle_id": bid,
-                    "pair_id": pid,
-                    "v_asst": v_tup[aa],
-                    "v_user": v_tup[au],
-                    "v_unused": v_tup[aun],
-                    "log_user_above_asst": ru < ra,
-                    "perm_congruent": pc,
-                }
-            )
-    return bundles
-
-
-def _verify_smoke_hooks(smoke: dict, expected_turn1_count: int) -> None:
-    assert smoke["passed"] is True
-    assert smoke["turn1_all_valid"] is True
-    assert len(smoke["turn1_table"]) == expected_turn1_count
-    assert all(v["valid"] is True for v in smoke["turn1_table"].values())
+def _verify_smoke_json(smoke: dict, iso_key: str, extra_keys: tuple[str, ...] = ()) -> float:
+    _check(smoke.get("passed") is True, "smoke.passed is not True")
     hc = smoke["hook_checks"]
-    assert hc["passed"] is True
+    _check(hc.get("passed") is True, "hook_checks.passed is not True")
     for k in (
         "measured_repeat_max_diff",
         "noop_max_diff",
-        "layer_last_pron_isolation_max_diff",
+        iso_key,
         "layer_last_final_token_positive_max_diff",
-        "suffix_clean_equivalence_max_diff",
-        "suffix_cross_framing_patched_equivalence_max_diff",
+        *extra_keys,
     ):
-        assert hc[k] == 0.0
+        _check(hc[k] == 0.0, f"hook_checks[{k}] == {hc[k]} != 0.0")
+    mass = float(smoke["smoke_mean_candidate_prob_mass"])
+    _check(0.995 <= mass <= 1.000001, f"unexpected smoke candidate prob mass {mass}")
+    return mass
 
 
-def _verify_phase2(repo: Path) -> dict[str, dict]:
-    # --- ESR-008 ---
+def compute_and_verify_tables(repo: Path) -> dict[str, str]:
+    """Verify all ESR-001..010 artifacts and render the five canonical REPORT.md Markdown tables."""
+    _check_working_tree_freeze(repo, "ESR-007 guarded", ESR007_FREEZE_COMMIT, ESR007_GUARDED_PATHS)
+    _check_working_tree_freeze(repo, "ESR-008 guarded", ESR008_PRE_COMMIT, ESR008_GUARDED_PATHS)
+    _check_working_tree_freeze(repo, "ESR-009 guarded", ESR009_PRE_COMMIT, ESR009_GUARDED_PATHS)
+    _check_working_tree_freeze(repo, "ESR-010 guarded", ESR010_PRE_COMMIT, ESR010_GUARDED_PATHS)
+    _check_working_tree_freeze(repo, "Committed results/", ESR010_RESULTS_COMMIT, ("results",))
+
+    # --- Phase I: ESR-001..007 ---
+    p1_smoke_masses: list[float] = []
+    for idx, sub in enumerate(
+        (
+            "esr001_qwen25_7b",
+            "esr002_qwen25_32b",
+            "esr003_qwen25_72b",
+            "esr004_qwen3_32b",
+            "esr005_olmo31_32b",
+            "esr006_qwen25_72b_gate80",
+            "esr007_qwen25_72b_explicit_rules",
+        ),
+        start=1,
+    ):
+        sm = json.loads((repo / "results" / sub / "smoke.json").read_text(encoding="utf-8"))
+        extra = ("suffix_clean_equivalence_max_diff", "suffix_patched_equivalence_max_diff") if idx == 7 else ()
+        p1_smoke_masses.append(_verify_smoke_json(sm, "layer_last_you_isolation_max_diff", extra))
+
+    _check(round(min(p1_smoke_masses) * 100, 2) == 99.56, "min smoke prob mass mismatch")
+    _check(round(max(p1_smoke_masses) * 100, 2) == 100.00, "max smoke prob mass mismatch")
+
+    gate_1_5 = {}
+    expected_1_5 = {
+        "esr001_qwen25_7b": (223, None),
+        "esr002_qwen25_32b": (308, (0.835, 0.705, 0.80, 0.74)),
+        "esr003_qwen25_72b": (335, (0.895, 0.78, 0.835, 0.84)),
+        "esr004_qwen3_32b": (229, (0.61, 0.535, 0.53, 0.615)),
+        "esr005_olmo31_32b": (221, (0.54, 0.565, 0.52, 0.585)),
+    }
+    for sub, (exp_k, exp_bd) in expected_1_5.items():
+        gf = json.loads((repo / "results" / sub / "gate_failure.json").read_text(encoding="utf-8"))
+        _check(gf["turn1_all_valid"] is True and gf["git"]["dirty"] is False, f"{sub} gate provenance invalid")
+        _check(math.isclose(gf["dev_clean_receiver_accuracy"], exp_k / 400.0, rel_tol=0, abs_tol=1e-12), sub)
+        if exp_bd is not None:
+            bd = gf["dev_clean_breakdown"]
+            got = (
+                bd["clean_accuracy_perm_congruent"],
+                bd["clean_accuracy_perm_reversed"],
+                bd["clean_accuracy_matches_greedy"],
+                bd["clean_accuracy_non_greedy"],
+            )
+            _check(all(math.isclose(a, b, rel_tol=0, abs_tol=1e-12) for a, b in zip(got, exp_bd)), f"{sub} bd")
+        gate_1_5[sub] = gf
+
+    fm6 = json.loads((repo / "results/esr006_qwen25_72b_gate80/freeze_manifest.json").read_text(encoding="utf-8"))
+    hs6 = json.loads((repo / "results/esr006_qwen25_72b_gate80/heldout_summary.json").read_text(encoding="utf-8"))
+    fm7 = json.loads((repo / "results/esr007_qwen25_72b_explicit_rules/freeze_manifest.json").read_text(encoding="utf-8"))
+    hs7 = json.loads((repo / "results/esr007_qwen25_72b_explicit_rules/heldout_summary.json").read_text(encoding="utf-8"))
+
+    for label, fm in (("ESR-006", fm6), ("ESR-007", fm7)):
+        rates = fm["discovery"]["layer_controlled_success_rates"]
+        _check(len(rates) == 79 and all(v == 0.0 for v in rates.values()), f"{label} 79-layer zero check failed")
+
+    s6_dev = _summarize_phase1_cases(repo / "results/esr006_qwen25_72b_gate80/dev_selected_layer_cases.jsonl", 20261230)
+    s6_test = _summarize_phase1_cases(repo / "results/esr006_qwen25_72b_gate80/heldout_cases.jsonl", 20261230)
+    s7_dev = _summarize_phase1_cases(
+        repo / "results/esr007_qwen25_72b_explicit_rules/dev_selected_layer_cases.jsonl", 20261232
+    )
+    s7_test = _summarize_phase1_cases(repo / "results/esr007_qwen25_72b_explicit_rules/heldout_cases.jsonl", 20261232)
+
+    _check((s6_dev["clean_ok"], s6_dev["cond1_clean_ok"], s6_dev["controlled_success"]) == (348, 274, 0), "s6_dev")
+    _check((s6_test["clean_ok"], s6_test["cond1_clean_ok"], s6_test["controlled_success"]) == (1379, 1048, 1), "s6_test")
+    _check((s7_dev["clean_ok"], s7_dev["cond1_clean_ok"], s7_dev["controlled_success"]) == (395, 390, 0), "s7_dev")
+    _check((s7_test["clean_ok"], s7_test["cond1_clean_ok"], s7_test["controlled_success"]) == (1587, 1566, 0), "s7_test")
+    _check(
+        all(math.isclose(a, b, rel_tol=0, abs_tol=1e-12) for a, b in zip(s6_test["bootstrap_ci"], hs6["heldout"]["bootstrap_ci_95"])),
+        "ESR-006 bootstrap CI mismatch",
+    )
+    _check(
+        all(math.isclose(a, b, rel_tol=0, abs_tol=1e-12) for a, b in zip(s7_test["bootstrap_ci"], hs7["heldout"]["bootstrap_ci_95"])),
+        "ESR-007 bootstrap CI mismatch",
+    )
+
+    gain = (s7_test["clean_ok"] - s6_test["clean_ok"]) / 1600.0
+    two_sample_se = math.sqrt(s6_test["bundle_clean_se"] ** 2 + s7_test["bundle_clean_se"] ** 2)
+    z_bundle = gain / two_sample_se
+    _check(round(gain * 100, 2) == 13.00 and round(two_sample_se * 100, 2) == 0.85 and round(z_bundle, 2) == 15.25, "gain/SE/z")
+    _check(round(_clopper_pearson_upper(400) * 100, 2) == 0.92, "Clopper-Pearson 0/400")
+    _check(round(_clopper_pearson_upper(18) * 100, 2) == 18.53, "Clopper-Pearson 0/18")
+
+    # Verify ESR-006 lone controlled-success case (bundle 264, case 3) & ESR-007 79-layer diagnostics
+    b264 = [r for r in s6_test["rows"] if r["bundle_id"] == 264 and r["case_idx"] == 3]
+    _check(len(b264) == 1 and int(b264[0]["controlled_success"]) == 1, "bundle 264 case 3 missing")
+    r264 = b264[0]
+    _check(
+        (r264["v1"], r264["v2"], r264["perm_congruent"], r264["matches_greedy"]) == ("purple", "pink", False, False)
+        and (r264["clean_receiver"]["logit_v1"], r264["clean_receiver"]["logit_v2"]) == (31.375, 31.125)
+        and (r264["patched_opposite"]["logit_v1"], r264["patched_opposite"]["logit_v2"]) == (31.375, 31.5)
+        and (r264["patched_disjoint"]["logit_v1"], r264["patched_disjoint"]["logit_v2"]) == (31.5, 31.375),
+        "bundle 264 logits mismatch",
+    )
+
+    diag7 = fm7["discovery"]["layer_diagnostics"]
+    t76 = [diag7[str(l)]["mean_target_logit_shift_toward_opposite"] for l in range(79) if l not in (53, 54, 55)]
+    c76 = [diag7[str(l)]["mean_control_logit_shift_toward_opposite"] for l in range(79) if l not in (53, 54, 55)]
+    _check(
+        (round(min(t76), 4), round(max(t76), 4)) == (-0.0225, 0.0192)
+        and (round(min(c76), 4), round(max(c76), 4)) == (-0.0170, 0.0197)
+        and max(diag7[str(l)]["raw_target_answer_change_rate"] for l in range(79)) == 0.0025
+        and [round(diag7[str(l)]["mean_target_logit_shift_toward_opposite"], 4) for l in (53, 54, 55)]
+        == [0.1089, 0.1342, 0.0991]
+        and [round(diag7[str(l)]["mean_control_logit_shift_toward_opposite"], 4) for l in (53, 54, 55)]
+        == [0.0131, -0.0011, 0.0186],
+        "ESR-007 79-layer diagnostics mismatch",
+    )
+
+    # --- Phase II: ESR-008..010 ---
+    p2_extra = ("suffix_clean_equivalence_max_diff", "suffix_cross_framing_patched_equivalence_max_diff")
     sm8 = json.loads((repo / "results/esr008_qwen25_72b_deictic_mirror/smoke.json").read_text(encoding="utf-8"))
     gf8 = json.loads((repo / "results/esr008_qwen25_72b_deictic_mirror/gate_failure.json").read_text(encoding="utf-8"))
-    _verify_smoke_hooks(sm8, 12)
-    assert gf8["git"]["commit"] == ESR008_PRE_COMMIT and gf8["git"]["dirty"] is False
-    cs8 = gf8["clean_summary"]
-    assert math.isclose(cs8["overall_clean_accuracy"], 105 / 192, rel_tol=0, abs_tol=1e-12)
-    assert [round(cs8["cell_clean_accuracies"][c] * 48) for c in CELLS_4] == [44, 15, 41, 5]
-    assert [round(cs8["cell_clean_accuracies_matches_greedy"][c] * 24) for c in CELLS_4] == [22, 8, 21, 2]
-    assert [round(cs8["cell_clean_accuracies_non_greedy"][c] * 24) for c in CELLS_4] == [22, 7, 20, 3]
-    assert math.isclose(cs8["clean_accuracy_perm_congruent"], 56 / 96, rel_tol=0, abs_tol=1e-12)
-    assert math.isclose(cs8["clean_accuracy_perm_reversed"], 49 / 96, rel_tol=0, abs_tol=1e-12)
-    assert cs8["bundle_all_4_clean_rate"] == 0.0 and cs8["pair_all_8_clean_rate"] == 0.0
-    assert math.isclose(cs8["clean_top1_agreement_rate"], 190 / 192, rel_tol=0, abs_tol=1e-12)
-
-    # --- ESR-009 ---
     sm9 = json.loads((repo / "results/esr009_qwen25_72b_sym_deictic/smoke.json").read_text(encoding="utf-8"))
     gf9 = json.loads((repo / "results/esr009_qwen25_72b_sym_deictic/gate_failure.json").read_text(encoding="utf-8"))
-    with gzip.open(repo / "results/esr009_qwen25_72b_sym_deictic/dev_clean_logits.jsonl.gz", "rt", encoding="utf-8") as f:
-        r9 = [json.loads(line) for line in f]
-    _verify_smoke_hooks(sm9, 12)
-    assert all(v["terminated"] is True for v in gf9["turn1_table"].values())
-    assert gf9["git"]["dirty"] is False and len(r9) == 288
-    b9 = _reconstruct_esr009_dev_bundles(gf9["runtime"]["dataset_seed"])
-    cs9 = gf9["clean_summary"]
-
-    clean_9 = [0, 0, 0, 0]
-    oth_9 = [0, 0, 0, 0]
-    un_9 = [0, 0, 0, 0]
-    tie_9 = [0, 0, 0, 0]
-    lu_clean_9 = {True: [0, 0, 0, 0], False: [0, 0, 0, 0]}
-    lu_all4_9 = {True: 0, False: 0}
-    bundle_ok_9: dict[int, bool] = {}
-
-    for b in b9:
-        bid = b["bundle_id"]
-        lu = b["log_user_above_asst"]
-        all4 = True
-        for ci, cname in enumerate(CELLS_4):
-            row = r9[4 * bid + ci]
-            assert row["cell"] == cname
-            exp = b["v_asst"] if cname in ("user_you", "asst_I") else b["v_user"]
-            opp = b["v_user"] if cname in ("user_you", "asst_I") else b["v_asst"]
-            w = row["win"]
-            if w == exp:
-                clean_9[ci] += 1
-                lu_clean_9[lu][ci] += 1
-            else:
-                all4 = False
-                if w == opp:
-                    oth_9[ci] += 1
-                elif w == b["v_unused"]:
-                    un_9[ci] += 1
-                elif w == "TIE":
-                    tie_9[ci] += 1
-        bundle_ok_9[bid] = all4
-        if all4:
-            lu_all4_9[lu] += 1
-
-    pair8_9 = sum(bundle_ok_9[2 * p] and bundle_ok_9[2 * p + 1] for p in range(36))
-    assert clean_9 == [36, 71, 26, 65] and sum(clean_9) == 198
-    assert oth_9 == [35, 1, 44, 4] and sum(oth_9) == 84
-    assert un_9 == [0, 0, 1, 1] and sum(un_9) == 2
-    assert tie_9 == [1, 0, 1, 2] and sum(tie_9) == 4
-    assert lu_clean_9[True] == [31, 35, 25, 29] and lu_all4_9[True] == 18
-    assert lu_clean_9[False] == [5, 36, 1, 36] and lu_all4_9[False] == 1
-    assert sum(bundle_ok_9.values()) == 19 and pair8_9 == 2
-    assert math.isclose(cs9["overall_clean_accuracy"], 198 / 288, rel_tol=0, abs_tol=1e-12)
-    assert math.isclose(cs9["bundle_all_4_clean_rate"], 19 / 72, rel_tol=0, abs_tol=1e-12)
-    assert math.isclose(cs9["pair_all_8_clean_rate"], 2 / 36, rel_tol=0, abs_tol=1e-12)
-    assert [round(cs9["cell_clean_accuracies_matches_greedy"][c] * 36) for c in CELLS_4] == [18, 36, 13, 33]
-    assert [round(cs9["cell_clean_accuracies_non_greedy"][c] * 36) for c in CELLS_4] == [18, 35, 13, 32]
-    assert math.isclose(cs9["clean_accuracy_perm_congruent"], 98 / 144, rel_tol=0, abs_tol=1e-12)
-    assert math.isclose(cs9["clean_accuracy_perm_reversed"], 100 / 144, rel_tol=0, abs_tol=1e-12)
-    assert math.isclose(cs9["clean_top1_agreement_rate"], 284 / 288, rel_tol=0, abs_tol=1e-12)
-
-    f1_diff_9 = sum(r9[4 * b][ "win"] != r9[4 * b + 1]["win"] for b in range(72))
-    f2_diff_9 = sum(r9[4 * b + 2]["win"] != r9[4 * b + 3]["win"] for b in range(72))
-    f1_both_9 = sum(
-        r9[4 * b["bundle_id"]]["win"] == b["v_asst"] and r9[4 * b["bundle_id"] + 1]["win"] == b["v_user"]
-        for b in b9
-    )
-    f2_both_9 = sum(
-        r9[4 * b["bundle_id"] + 2]["win"] == b["v_asst"] and r9[4 * b["bundle_id"] + 3]["win"] == b["v_user"]
-        for b in b9
-    )
-    you_diff_9 = sum(r9[4 * b]["win"] != r9[4 * b + 3]["win"] for b in range(72))
-    i_diff_9 = sum(r9[4 * b + 1]["win"] != r9[4 * b + 2]["win"] for b in range(72))
-    assert (f1_diff_9, f1_both_9, f2_diff_9, f2_both_9, you_diff_9, i_diff_9) == (36, 35, 24, 19, 33, 27)
-
-    # --- ESR-010 ---
     sm10 = json.loads((repo / "results/esr010_qwen25_72b_decollided_deictic/smoke.json").read_text(encoding="utf-8"))
     gf10 = json.loads((repo / "results/esr010_qwen25_72b_decollided_deictic/gate_failure.json").read_text(encoding="utf-8"))
+
+    for sm, gf, exp_t1 in ((sm8, gf8, 12), (sm9, gf9, 12), (sm10, gf10, 24)):
+        _verify_smoke_json(sm, "layer_last_pron_isolation_max_diff", p2_extra)
+        _check(sm["turn1_all_valid"] is True and len(sm["turn1_table"]) == exp_t1, "Phase II smoke Turn-1")
+        _check(gf["turn1_all_valid"] is True and gf["git"]["dirty"] is False, "Phase II gate provenance")
+    _check(gf8["git"]["commit"] == ESR008_PRE_COMMIT, "ESR-008 pre-commit mismatch")
+    _check(gf10["git"]["commit"] == ESR010_PRE_COMMIT, "ESR-010 pre-commit mismatch")
+    _check(all(v["terminated"] is True for v in gf9["turn1_table"].values()), "ESR-009 terminated check")
+    _check(
+        all(v["terminated"] is True and v["next_id"] == 151645 for v in gf10["turn1_table"].values()),
+        "ESR-010 <|im_end|> check",
+    )
+
+    cs8, cs9, cs10 = gf8["clean_summary"], gf9["clean_summary"], gf10["clean_summary"]
+    c8_cells = [round(cs8["cell_clean_accuracies"][c] * 48) for c in CELLS_4]
+    c8_gr = [round(cs8["cell_clean_accuracies_matches_greedy"][c] * 24) for c in CELLS_4]
+    c8_ng = [round(cs8["cell_clean_accuracies_non_greedy"][c] * 24) for c in CELLS_4]
+    c8_cong = round(cs8["clean_accuracy_perm_congruent"] * 96)
+    c8_rev = round(cs8["clean_accuracy_perm_reversed"] * 96)
+    c8_top1 = round(cs8["clean_top1_agreement_rate"] * 192)
+    _check(
+        c8_cells == [44, 15, 41, 5]
+        and c8_gr == [22, 8, 21, 2]
+        and c8_ng == [22, 7, 20, 3]
+        and (c8_cong, c8_rev, c8_top1) == (56, 49, 190)
+        and cs8["bundle_all_4_clean_rate"] == 0.0
+        and cs8["pair_all_8_clean_rate"] == 0.0,
+        "ESR-008 summary mismatch",
+    )
+
+    # Load frozen-builder-verified ESR-009 dev bundle metadata (tested against esr009.py in tests/test_verify_report.py)
+    b9 = json.loads((repo / "derived/esr009_dev_bundles.json").read_text(encoding="utf-8"))
+    with gzip.open(repo / "results/esr009_qwen25_72b_sym_deictic/dev_clean_logits.jsonl.gz", "rt", encoding="utf-8") as f:
+        r9 = [json.loads(line) for line in f]
     with gzip.open(repo / "results/esr010_qwen25_72b_decollided_deictic/dev_clean_logits.jsonl.gz", "rt", encoding="utf-8") as f:
         r10 = [json.loads(line) for line in f]
-    _verify_smoke_hooks(sm10, 24)
-    assert all(v["terminated"] is True and v["next_id"] == 151645 for v in gf10["turn1_table"].values())
-    assert gf10["git"]["commit"] == ESR010_PRE_COMMIT and gf10["git"]["dirty"] is False
-    assert len(r10) == 288
-    cs10 = gf10["clean_summary"]
+    _check(len(b9) == 72 and len(r9) == 288 and len(r10) == 288, "Phase II row count mismatch")
 
-    clean_10 = [sum(r["win"] == r["expected_clean"] for r in r10 if r["cell"] == c) for c in CELLS_4]
-    oth_10 = [sum(r["win"] == r["expected_flipped"] for r in r10 if r["cell"] == c) for c in CELLS_4]
-    un_10 = [sum(r["win"] == r["unused"] for r in r10 if r["cell"] == c) for c in CELLS_4]
-    tie_10 = [sum(r["win"] == "TIE" for r in r10 if r["cell"] == c) for c in CELLS_4]
-    assert clean_10 == [50, 61, 45, 32] and sum(clean_10) == 188
-    assert oth_10 == [18, 9, 25, 37] and sum(oth_10) == 89
-    assert un_10 == [3, 1, 1, 3] and sum(un_10) == 8
-    assert tie_10 == [1, 1, 1, 0] and sum(tie_10) == 3
+    for b_idx in range(72):
+        _check(b9[b_idx]["bundle_id"] == b_idx, "ESR-009 bundle_id order")
+        for k, cname in enumerate(CELLS_4):
+            _check((r9[4 * b_idx + k]["case"], r9[4 * b_idx + k]["cell"]) == (4 * b_idx + k, cname), "ESR-009 row order")
+            _check(
+                (r10[4 * b_idx + k]["bundle"], r10[4 * b_idx + k]["case"], r10[4 * b_idx + k]["cell"])
+                == (b_idx, 4 * b_idx + k, cname),
+                "ESR-010 row order",
+            )
 
-    expected_regimes_10 = {
-        (True, True): ([15, 16, 15, 5], 2),
-        (True, False): ([5, 17, 2, 16], 0),
-        (False, True): ([17, 11, 17, 0], 0),
-        (False, False): ([13, 17, 11, 11], 4),
-    }
-    for (uf, lu), (exp_cells, exp_all4) in expected_regimes_10.items():
-        bids = sorted({r["bundle"] for r in r10 if r["user_selects_first"] == uf and r["log_user_above_asst"] == lu})
-        assert len(bids) == 18
-        got_cells = [
-            sum(r["win"] == r["expected_clean"] for r in r10 if r["bundle"] in bids and r["cell"] == c)
-            for c in CELLS_4
-        ]
-        got_all4 = sum(all(r10[4 * b + k]["win"] == r10[4 * b + k]["expected_clean"] for k in range(4)) for b in bids)
-        assert got_cells == exp_cells and got_all4 == exp_all4
+    # Normalize ESR-009 and ESR-010 into one common per-case schema
+    norm9: list[dict] = []
+    for b in b9:
+        bid = b["bundle_id"]
+        for k, cname in enumerate(CELLS_4):
+            exp = b["v_asst"] if cname in ("user_you", "asst_I") else b["v_user"]
+            opp = b["v_user"] if cname in ("user_you", "asst_I") else b["v_asst"]
+            norm9.append(
+                {
+                    "bundle": bid,
+                    "pair": b["pair_id"],
+                    "cell": cname,
+                    "user_selects_first": True,
+                    "log_user_above_asst": bool(b["log_user_above_asst"]),
+                    "perm_congruent": bool(b["perm_congruent"]),
+                    "expected_clean": exp,
+                    "expected_flipped": opp,
+                    "unused": b["v_unused"],
+                    "win": r9[4 * bid + k]["win"],
+                }
+            )
+    norm10: list[dict] = [
+        {
+            "bundle": r["bundle"],
+            "pair": r["bundle"] // 2,
+            "cell": r["cell"],
+            "user_selects_first": bool(r["user_selects_first"]),
+            "log_user_above_asst": bool(r["log_user_above_asst"]),
+            "perm_congruent": bool(r["perm_congruent"]),
+            "expected_clean": r["expected_clean"],
+            "expected_flipped": r["expected_flipped"],
+            "unused": r["unused"],
+            "win": r["win"],
+        }
+        for r in r10
+    ]
 
-    # Verify order-crossed dominant-participant capture rates & Framing-2 lower-in-LOG counts
-    uf_true_lu_false = [r for r in r10 if r["user_selects_first"] is True and r["log_user_above_asst"] is False]
-    user_vault_wins = sum(
+    def _agg_3way(rows: list[dict], cs: dict) -> dict:
+        cl = [sum(r["win"] == r["expected_clean"] for r in rows if r["cell"] == c) for c in CELLS_4]
+        ot = [sum(r["win"] == r["expected_flipped"] for r in rows if r["cell"] == c) for c in CELLS_4]
+        un = [sum(r["win"] == r["unused"] for r in rows if r["cell"] == c) for c in CELLS_4]
+        ti = [sum(r["win"] == "TIE" for r in rows if r["cell"] == c) for c in CELLS_4]
+        b_ok = {b: all(rows[4 * b + k]["win"] == rows[4 * b + k]["expected_clean"] for k in range(4)) for b in range(72)}
+        all4 = sum(b_ok.values())
+        pair8 = sum(b_ok[2 * p] and b_ok[2 * p + 1] for p in range(36))
+        cong = sum(r["win"] == r["expected_clean"] for r in rows if r["perm_congruent"])
+        rev = sum(r["win"] == r["expected_clean"] for r in rows if not r["perm_congruent"])
+        gr = [round(cs["cell_clean_accuracies_matches_greedy"][c] * 36) for c in CELLS_4]
+        ng = [round(cs["cell_clean_accuracies_non_greedy"][c] * 36) for c in CELLS_4]
+        top1 = round(cs["clean_top1_agreement_rate"] * 288)
+        _check(
+            all(math.isclose(cl[i] / 72, cs["cell_clean_accuracies"][c], rel_tol=0, abs_tol=1e-12) for i, c in enumerate(CELLS_4))
+            and all(math.isclose(ot[i] / 72, cs["cell_other_participant_error_rates"][c], rel_tol=0, abs_tol=1e-12) for i, c in enumerate(CELLS_4))
+            and all(math.isclose(un[i] / 72, cs["cell_unused_probe_error_rates"][c], rel_tol=0, abs_tol=1e-12) for i, c in enumerate(CELLS_4))
+            and all(math.isclose(ti[i] / 72, cs["cell_tie_rates"][c], rel_tol=0, abs_tol=1e-12) for i, c in enumerate(CELLS_4))
+            and math.isclose(all4 / 72, cs["bundle_all_4_clean_rate"], rel_tol=0, abs_tol=1e-12)
+            and math.isclose(pair8 / 36, cs["pair_all_8_clean_rate"], rel_tol=0, abs_tol=1e-12)
+            and math.isclose(cong / 144, cs["clean_accuracy_perm_congruent"], rel_tol=0, abs_tol=1e-12)
+            and math.isclose(rev / 144, cs["clean_accuracy_perm_reversed"], rel_tol=0, abs_tol=1e-12),
+            "3-way clean_summary cross-check failed",
+        )
+        return {
+            "clean": cl,
+            "oth": ot,
+            "un": un,
+            "tie": ti,
+            "all4": all4,
+            "pair8": pair8,
+            "cong": cong,
+            "rev": rev,
+            "gr": gr,
+            "ng": ng,
+            "top1": top1,
+            "mass": float(cs["mean_clean_candidate_prob_mass"]),
+        }
+
+    a9 = _agg_3way(norm9, cs9)
+    a10 = _agg_3way(norm10, cs10)
+    _check(a9["clean"] == [36, 71, 26, 65] and a10["clean"] == [50, 61, 45, 32], "ESR-009/010 cell totals")
+
+    def _sub_regime(rows: list[dict], pred) -> tuple[int, list[int], int]:
+        bids = [b for b in range(72) if pred(rows[4 * b])]
+        n_b = len(bids)
+        cells = [sum(rows[4 * b + k]["win"] == rows[4 * b + k]["expected_clean"] for b in bids) for k in range(4)]
+        all4 = sum(all(rows[4 * b + k]["win"] == rows[4 * b + k]["expected_clean"] for k in range(4)) for b in bids)
+        return n_b, cells, all4
+
+    r9_lu_t = _sub_regime(norm9, lambda r: r["log_user_above_asst"])
+    r9_lu_f = _sub_regime(norm9, lambda r: not r["log_user_above_asst"])
+    r10_uf_t = _sub_regime(norm10, lambda r: r["user_selects_first"])
+    r10_uf_f = _sub_regime(norm10, lambda r: not r["user_selects_first"])
+    r10_tt = _sub_regime(norm10, lambda r: r["user_selects_first"] and r["log_user_above_asst"])
+    r10_tf = _sub_regime(norm10, lambda r: r["user_selects_first"] and not r["log_user_above_asst"])
+    r10_ft = _sub_regime(norm10, lambda r: (not r["user_selects_first"]) and r["log_user_above_asst"])
+    r10_ff = _sub_regime(norm10, lambda r: (not r["user_selects_first"]) and (not r["log_user_above_asst"]))
+
+    _check(r9_lu_t == (36, [31, 35, 25, 29], 18) and r9_lu_f == (36, [5, 36, 1, 36], 1), "ESR-009 LOG split")
+    _check(
+        r10_tt == (18, [15, 16, 15, 5], 2)
+        and r10_tf == (18, [5, 17, 2, 16], 0)
+        and r10_ft == (18, [17, 11, 17, 0], 0)
+        and r10_ff == (18, [13, 17, 11, 11], 4),
+        "ESR-010 2x2 order split",
+    )
+
+    # Verify exploratory order-crossed dominant-participant capture & Framing-2 lower-in-LOG counts
+    uf_t_lu_f_rows = [r for r in norm10 if r["user_selects_first"] and not r["log_user_above_asst"]]
+    user_cap = sum(
         r["win"] == (r["expected_flipped"] if r["cell"] in ("user_you", "asst_I") else r["expected_clean"])
-        for r in uf_true_lu_false
+        for r in uf_t_lu_f_rows
     )
-    uf_false_lu_true = [r for r in r10 if r["user_selects_first"] is False and r["log_user_above_asst"] is True]
-    asst_vault_wins = sum(
+    uf_f_lu_t_rows = [r for r in norm10 if (not r["user_selects_first"]) and r["log_user_above_asst"]]
+    asst_cap = sum(
         r["win"] == (r["expected_clean"] if r["cell"] in ("user_you", "asst_I") else r["expected_flipped"])
-        for r in uf_false_lu_true
+        for r in uf_f_lu_t_rows
     )
-    assert (user_vault_wins, asst_vault_wins) == (62, 57)
+    _check((user_cap, asst_cap) == (62, 57), "order-crossed capture counts")
 
     for c_f2 in ("asst_I", "asst_you"):
-        lower_wins = 0
-        for r in (x for x in r10 if x["cell"] == c_f2):
+        low_wins = 0
+        for r in (x for x in norm10 if x["cell"] == c_f2):
             u_v = r["expected_flipped"] if c_f2 == "asst_I" else r["expected_clean"]
             a_v = r["expected_clean"] if c_f2 == "asst_I" else r["expected_flipped"]
-            bot_v = a_v if r["log_user_above_asst"] else u_v
-            if r["win"] == bot_v:
-                lower_wins += 1
-        assert lower_wins == 55
+            if r["win"] == (a_v if r["log_user_above_asst"] else u_v):
+                low_wins += 1
+        _check(low_wins == 55, f"{c_f2} lower-in-LOG count")
 
-    f1_diff_10 = sum(r10[4 * b]["win"] != r10[4 * b + 1]["win"] for b in range(72))
-    f2_diff_10 = sum(r10[4 * b + 2]["win"] != r10[4 * b + 3]["win"] for b in range(72))
-    f1_both_10 = sum(
-        r10[4 * b]["win"] == r10[4 * b]["expected_clean"]
-        and r10[4 * b + 1]["win"] == r10[4 * b + 1]["expected_clean"]
-        for b in range(72)
+    def _pair_contrast(rows: list[dict], i1: int, i2: int) -> tuple[int, int, int]:
+        diff_nt = same_nt = ties = 0
+        for b in range(72):
+            w1, w2 = rows[4 * b + i1]["win"], rows[4 * b + i2]["win"]
+            if w1 == "TIE" or w2 == "TIE":
+                ties += 1
+            elif w1 != w2:
+                diff_nt += 1
+            else:
+                same_nt += 1
+        return diff_nt, same_nt, ties
+
+    def _both_ok(rows: list[dict], i1: int, i2: int, aligned_only: bool = False) -> tuple[int, int]:
+        bids = [
+            b
+            for b in range(72)
+            if (not aligned_only) or (rows[4 * b]["user_selects_first"] == rows[4 * b]["log_user_above_asst"])
+        ]
+        ok = sum(
+            rows[4 * b + i1]["win"] == rows[4 * b + i1]["expected_clean"]
+            and rows[4 * b + i2]["win"] == rows[4 * b + i2]["expected_clean"]
+            for b in bids
+        )
+        return ok, len(bids)
+
+    c9_f1, c10_f1 = _pair_contrast(norm9, 0, 1), _pair_contrast(norm10, 0, 1)
+    c9_f2, c10_f2 = _pair_contrast(norm9, 2, 3), _pair_contrast(norm10, 2, 3)
+    c9_you, c10_you = _pair_contrast(norm9, 0, 3), _pair_contrast(norm10, 0, 3)
+    c9_i, c10_i = _pair_contrast(norm9, 1, 2), _pair_contrast(norm10, 1, 2)
+    b9_f1, b10_f1, b10_f1_al = _both_ok(norm9, 0, 1), _both_ok(norm10, 0, 1), _both_ok(norm10, 0, 1, True)
+    b9_f2, b10_f2, b10_f2_al = _both_ok(norm9, 2, 3), _both_ok(norm10, 2, 3), _both_ok(norm10, 2, 3, True)
+    _check(
+        (c9_f1, c10_f1) == ((35, 36, 1), (43, 27, 2))
+        and (c9_f2, c10_f2) == ((21, 48, 3), (8, 63, 1))
+        and (c9_you, c10_you) == ((30, 39, 3), (17, 54, 1))
+        and (c9_i, c10_i) == ((26, 45, 1), (36, 34, 2))
+        and (b9_f1, b10_f1, b10_f1_al) == ((35, 72), (39, 72), (25, 36))
+        and (b9_f2, b10_f2, b10_f2_al) == ((19, 72), (6, 72), (6, 36)),
+        "within-bundle contrasts mismatch",
     )
-    f2_both_10 = sum(
-        r10[4 * b + 2]["win"] == r10[4 * b + 2]["expected_clean"]
-        and r10[4 * b + 3]["win"] == r10[4 * b + 3]["expected_clean"]
-        for b in range(72)
+
+    # --- Render the 5 canonical Markdown tables ---
+    t2_2 = "\n".join(
+        [
+            "| ID | Protocol & Design | Model (`HuggingFace ID` @ short rev) | Layers & GPUs | Dataset Seed | Dev Gate | Dev Clean Acc (Cases / Uniform Baseline) | Stage Reached |",
+            "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |",
+            f"| **`ESR-001`** | v1.2 (1-actor, implicit rules) | `Qwen/Qwen2.5-7B-Instruct` (`a09a35458c70`) | `28L` (`1×L4`) | `20261219` | 90% overall | **{_pct(223, 400)}** (`223/400`, `50%`) | Smoke hooks passed; stopped at 90% dev gate |",
+            f"| **`ESR-002`** | v1.2 (1-actor, implicit rules) | `Qwen/Qwen2.5-32B-Instruct` (`5ede1c97bbab`) | `64L` (`4×L4`) | `20261221` | 90% overall | **{_pct(308, 400)}** (`308/400`, `50%`) | Smoke hooks passed; stopped at 90% dev gate |",
+            f"| **`ESR-003`** | v1.2 (1-actor, implicit rules) | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261223` | 90% overall | **{_pct(335, 400)}** (`335/400`, `50%`) | Smoke hooks passed; stopped at 90% dev gate |",
+            f"| **`ESR-004`** | v1.2 (1-actor, implicit rules) | `Qwen/Qwen3-32B` non-thinking (`9216db5781bf`) | `64L` (`4×L4`) | `20261225` | 90% overall | **{_pct(229, 400)}** (`229/400`, `50%`) | Smoke hooks passed; stopped at 90% dev gate |",
+            f"| **`ESR-005`** | v1.2 (1-actor, implicit rules) | `allenai/Olmo-3.1-32B-Instruct` (`ac0587e4a774`) | `64L` (`4×L4`) | `20261227` | 90% overall | **{_pct(221, 400)}** (`221/400`, `50%`) | Smoke hooks passed; stopped at 90% dev gate |",
+            f"| **`ESR-006`** | v1.2 (1-actor, implicit rules) | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261229` | 80% overall | **{_pct(s6_dev['clean_ok'], 400)}** (`{s6_dev['clean_ok']}/400`, `50%`) | 79L dev sweep + `L*=0` held-out test |",
+            f"| **`ESR-007`** | **v1.3 (1-actor, explicit rules)** | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261231` | 80% overall | **{_pct(s7_dev['clean_ok'], 400)}** (`{s7_dev['clean_ok']}/400`, `50%`) | 79L dev sweep + `L*=0` held-out test |",
+            f"| **`ESR-008`** | v2.0 (`2×2` deictic, 2-ch complement) | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261233` | 90% min-cell | **{_pct(sum(c8_cells), 192)}** (`{sum(c8_cells)}/192`, `50%`; min **{_pct(min(c8_cells), 48)}**) | Smoke hooks passed; stopped at 4-cell dev gate |",
+            f"| **`ESR-009`** | v2.1 (`2×2` deictic, 3-ch `\"I choose\"`) | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261235` | 90% min-cell & `>50%` pair-8 | **{_pct(sum(a9['clean']), 288)}** (`{sum(a9['clean'])}/288`, `33.33%`; min **{_pct(min(a9['clean']), 72)}**) | Smoke hooks passed; stopped at 4-cell / pair-8 gate |",
+            f"| **`ESR-010`** | v2.2 (`2×2` deictic, 3-ch de-collided) | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261237` | 90% min-cell & `>50%` pair-8 | **{_pct(sum(a10['clean']), 288)}** (`{sum(a10['clean'])}/288`, `33.33%`; min **{_pct(min(a10['clean']), 72)}**) | Smoke hooks passed; stopped at 4-cell / pair-8 gate |",
+        ]
     )
-    f1_both_cong_10 = sum(
-        r10[4 * b]["win"] == r10[4 * b]["expected_clean"]
-        and r10[4 * b + 1]["win"] == r10[4 * b + 1]["expected_clean"]
-        for b in range(72)
-        if r10[4 * b]["user_selects_first"] == r10[4 * b]["log_user_above_asst"]
+
+    def _ci_str(ci: tuple[float, float], note: bool = False) -> str:
+        base = f"`[{ci[0]:.2%}, {ci[1]:.2%}]`"
+        if ci[1] > 0:
+            return f"**{base}** (`[{ci[0]:g}, {ci[1]:.6f}]`)"
+        return f"**{base}** *(see note)*" if note else base
+
+    t2_3 = "\n".join(
+        [
+            "| Metric | `ESR-006` Dev (`400` cases) | `ESR-006` Held-Out (`1,600` cases) | `ESR-007` Dev (`400` cases) | `ESR-007` Held-Out (`1,600` cases) |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+            "| **Protocol / World Rules** | v1.2 (Implicit) | v1.2 (Implicit) | v1.3 (Explicit pre-`LOG`) | v1.3 (Explicit pre-`LOG`) |",
+            "| **Uniform `seq_len` / `you_idx` (`Qwen2.5` tok)** | `100` / `61` | `100` / `61` | `133` / `94` | `133` / `94` |",
+            "| **Dataset / Bootstrap Seeds** | `20261229` / `20261230` | `20261229` / `20261230` | `20261231` / `20261232` | `20261231` / `20261232` |",
+            "| **Smoke Gated Hook Diffs (`tol = 1e-5`)** | `0.0` (3 checks) | Frozen from dev | `0.0` (5 checks, incl. suffix) | Frozen from dev |",
+            f"| **Clean Receiver Accuracy** | **{_pct(s6_dev['clean_ok'], 400)}** (`{s6_dev['clean_ok']}/400`) | **{_pct(s6_test['clean_ok'], 1600)}** (`{s6_test['clean_ok']:,}/1,600`) | **{_pct(s7_dev['clean_ok'], 400)}** (`{s7_dev['clean_ok']}/400`) | **{_pct(s7_test['clean_ok'], 1600)}** (`{s7_test['clean_ok']:,}/1,600`) |",
+            f"| ↳ *Perm-Congruent Order* | `{_pct(s6_dev['cong_ok'], 200)}` (`{s6_dev['cong_ok']}/200`) | `{_pct(s6_test['cong_ok'], 800)}` (`{s6_test['cong_ok']}/800`) | `{_pct(s7_dev['cong_ok'], 200)}` (`{s7_dev['cong_ok']}/200`) | `{_pct(s7_test['cong_ok'], 800)}` (`{s7_test['cong_ok']}/800`) |",
+            f"| ↳ *Perm-Reversed Order* | `{_pct(s6_dev['rev_ok'], 200)}` (`{s6_dev['rev_ok']}/200`) | `{_pct(s6_test['rev_ok'], 800)}` (`{s6_test['rev_ok']}/800`) | `{_pct(s7_dev['rev_ok'], 200)}` (`{s7_dev['rev_ok']}/200`) | `{_pct(s7_test['rev_ok'], 800)}` (`{s7_test['rev_ok']}/800`) |",
+            f"| ↳ *Matches Turn-1 Greedy Digit* | `{_pct(s6_dev['greedy_ok'], 200)}` (`{s6_dev['greedy_ok']}/200`) | `{_pct(s6_test['greedy_ok'], 800)}` (`{s6_test['greedy_ok']}/800`) | `{_pct(s7_dev['greedy_ok'], 200)}` (`{s7_dev['greedy_ok']}/200`) | `{_pct(s7_test['greedy_ok'], 800)}` (`{s7_test['greedy_ok']}/800`) |",
+            f"| ↳ *Counterfactual Non-Greedy Digit* | `{_pct(s6_dev['nongreedy_ok'], 200)}` (`{s6_dev['nongreedy_ok']}/200`) | `{_pct(s6_test['nongreedy_ok'], 800)}` (`{s6_test['nongreedy_ok']}/800`) | `{_pct(s7_dev['nongreedy_ok'], 200)}` (`{s7_dev['nongreedy_ok']}/200`) | `{_pct(s7_test['nongreedy_ok'], 800)}` (`{s7_test['nongreedy_ok']}/800`) |",
+            f"| **Clean Disjoint-Donor Accuracy** | `{_pct(s6_dev['disjoint_clean_ok'], 400)}` (`{s6_dev['disjoint_clean_ok']}/400`) | `{_pct(s6_test['disjoint_clean_ok'], 1600)}` (`{s6_test['disjoint_clean_ok']:,}/1,600`) | `{_pct(s7_dev['disjoint_clean_ok'], 400)}` (`{s7_dev['disjoint_clean_ok']}/400`) | `{_pct(s7_test['disjoint_clean_ok'], 1600)}` (`{s7_test['disjoint_clean_ok']:,}/1,600`) |",
+            f"| **3-Way Clean Eligible (`cond1_clean_ok`)** | `{_pct(s6_dev['cond1_clean_ok'], 400)}` (`{s6_dev['cond1_clean_ok']}/400`) | `{_pct(s6_test['cond1_clean_ok'], 1600)}` (`{s6_test['cond1_clean_ok']:,}/1,600`) | `{_pct(s7_dev['cond1_clean_ok'], 400)}` (`{s7_dev['cond1_clean_ok']}/400`) | `{_pct(s7_test['cond1_clean_ok'], 1600)}` (`{s7_test['cond1_clean_ok']:,}/1,600`) |",
+            f"| **Mean Clean Two-Word Prob Mass** | `{s6_dev['prob_mass']:.4%}` | `{s6_test['prob_mass']:.4%}` | `{s7_dev['prob_mass']:.4%}` | `{s7_test['prob_mass']:.4%}` |",
+            f"| **Full-Vocab Top-1 Agreement (Clean)** | `{_pct(s6_dev['top1_clean'], 400)}` (`{s6_dev['top1_clean']}/400`) | `{_pct(s6_test['top1_clean'], 1600)}` (`{s6_test['top1_clean']:,}/1,600`) | `{_pct(s7_dev['top1_clean'], 400)}` (`{s7_dev['top1_clean']}/400`) | `{_pct(s7_test['top1_clean'], 1600)}` (`{s7_test['top1_clean']:,}/1,600`) |",
+            f"| **Exact `bfloat16` Ties (Clean / Patch-Opp / Patch-Dis)** | `{' / '.join(map(str, s6_dev['ties']))}` | `{' / '.join(map(str, s6_test['ties']))}` | `{' / '.join(map(str, s7_dev['ties']))}` | `{' / '.join(map(str, s7_test['ties']))}` |",
+            f"| **Mean Clean Margin (`logit_self − logit_other`)** | `{s6_dev['margins'][0]:+.4f}` | `{s6_test['margins'][0]:+.4f}` | `{s7_dev['margins'][0]:+.4f}` | `{s7_test['margins'][0]:+.4f}` |",
+            f"| **Mean Margin After Target Patch (`L* = 0`)** | `{s6_dev['margins'][1]:+.4f}` | `{s6_test['margins'][1]:+.4f}` | `{s7_dev['margins'][1]:+.4f}` | `{s7_test['margins'][1]:+.4f}` |",
+            f"| **Mean Margin After Control Patch (`L* = 0`)** | `{s6_dev['margins'][2]:+.4f}` | `{s6_test['margins'][2]:+.4f}` | `{s7_dev['margins'][2]:+.4f}` | `{s7_test['margins'][2]:+.4f}` |",
+            "| **Exploratory Dev Sweep (`layers 0..78`) `> 0%` Layers** | **`0 / 79` layers** (`L*=0`) | Only `L* = 0` tested | **`0 / 79` layers** (`L*=0`) | Only `L* = 0` tested |",
+            f"| **Raw Target-Patch Answer-Change Rate (`L* = 0`)** | `{_pct(s6_dev['opp_changed'], 400)}` (`{s6_dev['opp_changed']}/400`) | `{_pct(s6_test['opp_changed'], 1600)}` (`{s6_test['opp_changed']}/1,600`) | `{_pct(s7_dev['opp_changed'], 400)}` (`{s7_dev['opp_changed']}/400`) | `{_pct(s7_test['opp_changed'], 1600)}` (`{s7_test['opp_changed']}/1,600`) |",
+            f"| **Raw Control-Patch Answer-Change Rate (`L* = 0`)** | `{_pct(s6_dev['dis_changed'], 400)}` (`{s6_dev['dis_changed']}/400`) | `{_pct(s6_test['dis_changed'], 1600)}` (`{s6_test['dis_changed']}/1,600`) | `{_pct(s7_dev['dis_changed'], 400)}` (`{s7_dev['dis_changed']}/400`) | `{_pct(s7_test['dis_changed'], 1600)}` (`{s7_test['dis_changed']}/1,600`) |",
+            f"| **Controlled Causal Success Rate** | **{_pct(s6_dev['controlled_success'], 400)}** (`{s6_dev['controlled_success']}/400`) | **{_pct(s6_test['controlled_success'], 1600)}** (`{s6_test['controlled_success']}/1,600`) | **{_pct(s7_dev['controlled_success'], 400)}** (`{s7_dev['controlled_success']}/400`) | **{_pct(s7_test['controlled_success'], 1600)}** (`{s7_test['controlled_success']}/1,600`) |",
+            f"| ↳ *Controlled Success: Perm-Congruent / Reversed* | `{s6_dev['cs_cong']}/200` / `{s6_dev['cs_rev']}/200` | `{s6_test['cs_cong']}/800` / `{s6_test['cs_rev']}/800` (`{_pct(s6_test['cs_rev'], 800)}`) | `{s7_dev['cs_cong']}/200` / `{s7_dev['cs_rev']}/200` | `{s7_test['cs_cong']}/800` / `{s7_test['cs_rev']}/800` |",
+            f"| ↳ *Controlled Success: Greedy / Counterfactual* | `{s6_dev['cs_greedy']}/200` / `{s6_dev['cs_nongreedy']}/200` | `{s6_test['cs_greedy']}/800` / `{s6_test['cs_nongreedy']}/800` (`{_pct(s6_test['cs_nongreedy'], 800)}`) | `{s7_dev['cs_greedy']}/200` / `{s7_dev['cs_nongreedy']}/200` | `{s7_test['cs_greedy']}/800` / `{s7_test['cs_nongreedy']}/800` |",
+            f"| **95% Whole-Bundle Bootstrap CI (`2,000` draws)** | {_ci_str(s6_dev['bootstrap_ci'])} | {_ci_str(s6_test['bootstrap_ci'])} | {_ci_str(s7_dev['bootstrap_ci'])} | {_ci_str(s7_test['bootstrap_ci'], note=True)} |",
+            "| **Meets `> 50%` Lower-Bound Criterion?** | `false` | **`false`** | `false` | **`false`** |",
+            f"| **Measured 8×L4 GPU Elapsed Runtime** | {_fmt_sec(fm6['discovery']['elapsed_seconds'])} | {_fmt_sec(hs6['elapsed_seconds'])} | {_fmt_sec(fm7['discovery']['elapsed_seconds'])} | {_fmt_sec(hs7['elapsed_seconds'])} |",
+        ]
     )
-    you_diff_10 = sum(r10[4 * b]["win"] != r10[4 * b + 3]["win"] for b in range(72))
-    i_diff_10 = sum(r10[4 * b + 1]["win"] != r10[4 * b + 2]["win"] for b in range(72))
-    assert (f1_diff_10, f1_both_10, f1_both_cong_10, f2_diff_10, f2_both_10, you_diff_10, i_diff_10) == (
-        45,
-        39,
-        25,
-        9,
-        6,
-        18,
-        38,
+
+    p9_part = sum(a9["clean"]) + sum(a9["oth"])
+    p10_part = sum(a10["clean"]) + sum(a10["oth"])
+    t3_2 = "\n".join(
+        [
+            "| Metric | `ESR-008` Dev (`192` cases, `48`/cell) | `ESR-009` Dev (`288` cases, `72`/cell) | `ESR-010` Dev (`288` cases, `72`/cell) |",
+            "| :--- | :---: | :---: | :---: |",
+            "| **Protocol & Channels / Vaults (Uniform Baseline)** | v2.0 (`2` ch / `2` vaults, `50.00%`) | v2.1 (`3` ch / `3` vaults, `33.33%`; `50%` 2-part) | v2.2 (`3` ch / `3` vaults, `33.33%`; `50%` 2-part) |",
+            "| **`Framing 1` / `Framing 2` (`seq_len` @ `pron_idx`)** | `203 @ 159` / `202 @ 153` | `255 @ 202` / `254 @ 196` | `246 @ 193` / `245 @ 187` |",
+            "| **Dataset / Bootstrap Seeds** | `20261233` / `20261234` | `20261235` / `20261236` | `20261237` / `20261238` |",
+            "| **Turn-1 Greedy Validity & `<\\|im_end\\|>` Check** | `12 / 12` valid digits | `12 / 12` valid terminated sentences | `24 / 24` valid `<\\|im_end\\|>` digits |",
+            "| **32-Case Smoke Hook & Cross-Framing Diffs (`5` checks)** | `0.0` (`passed = true`) | `0.0` (`passed = true`) | `0.0` (`passed = true`) |",
+            f"| **Overall Clean Accuracy** | **{_pct(sum(c8_cells), 192)}** (`{sum(c8_cells)}/192`) | **{_pct(sum(a9['clean']), 288)}** (`{sum(a9['clean'])}/288`) | **{_pct(sum(a10['clean']), 288)}** (`{sum(a10['clean'])}/288`) |",
+            f"| **Cells Passing `>= 90.00%` / Min Cell Accuracy** | `1 / 4` · **{_pct(min(c8_cells), 48)}** (`{min(c8_cells)}/48`, `asst_you`) | `2 / 4` · **{_pct(min(a9['clean']), 72)}** (`{min(a9['clean'])}/72`, `asst_I`) | `0 / 4` · **{_pct(min(a10['clean']), 72)}** (`{min(a10['clean'])}/72`, `asst_you`) |",
+            f"| **`user_you` Clean Acc (`user:` `\"you\"` → Assistant)** | **{_pct(c8_cells[0], 48)}** (`{c8_cells[0]}/48`) | **{_pct(a9['clean'][0], 72)}** (`{a9['clean'][0]}/72`) | **{_pct(a10['clean'][0], 72)}** (`{a10['clean'][0]}/72`) |",
+            f"| **`user_I` Clean Acc (`user:` `\"I\"` → User)** | **{_pct(c8_cells[1], 48)}** (`{c8_cells[1]}/48`) | **{_pct(a9['clean'][1], 72)}** (`{a9['clean'][1]}/72`) | **{_pct(a10['clean'][1], 72)}** (`{a10['clean'][1]}/72`) |",
+            f"| **`asst_I` Clean Acc (`assistant:` `\"I\"` → Assistant)** | **{_pct(c8_cells[2], 48)}** (`{c8_cells[2]}/48`) | **{_pct(a9['clean'][2], 72)}** (`{a9['clean'][2]}/72`) | **{_pct(a10['clean'][2], 72)}** (`{a10['clean'][2]}/72`) |",
+            f"| **`asst_you` Clean Acc (`assistant:` `\"you\"` → User)** | **{_pct(c8_cells[3], 48)}** (`{c8_cells[3]}/48`) | **{_pct(a9['clean'][3], 72)}** (`{a9['clean'][3]}/72`) | **{_pct(a10['clean'][3], 72)}** (`{a10['clean'][3]}/72`) |",
+            f"| **Unique Participant-Vault Winners (`clean + opp`)** | *(2-vault design)* | **{_pct(p9_part, 288)}** (`{p9_part}/288`) | **{_pct(p10_part, 288)}** (`{p10_part}/288`) |",
+            f"| **Other-Participant Role-Reversal Errors (`4` cells)** | *(2-vault: non-clean = opp or tie)* | **{_pct(sum(a9['oth']), 288)}** (`{sum(a9['oth'])}/288`: `{', '.join(map(str, a9['oth']))}`) | **{_pct(sum(a10['oth']), 288)}** (`{sum(a10['oth'])}/288`: `{', '.join(map(str, a10['oth']))}`) |",
+            f"| **Unused-Probe Distractor Wins (`4` cells)** | N/A (`2`-channel design) | **{_pct(sum(a9['un']), 288)}** (`{sum(a9['un'])}/288`: `{', '.join(map(str, a9['un']))}`) | **{_pct(sum(a10['un']), 288)}** (`{sum(a10['un'])}/288`: `{', '.join(map(str, a10['un']))}`) |",
+            f"| **Exact `bfloat16` Ties (`4` cells)** | Not split in v2.0 `gate_failure.json` | **{_pct(sum(a9['tie']), 288)}** (`{sum(a9['tie'])}/288`: `{', '.join(map(str, a9['tie']))}`) | **{_pct(sum(a10['tie']), 288)}** (`{sum(a10['tie'])}/288`: `{', '.join(map(str, a10['tie']))}`) |",
+            f"| **Clean Acc: Matches Greedy vs. Counterfactual** | `{_pct(sum(c8_gr), 96)}` (`{sum(c8_gr)}/96`) / `{_pct(sum(c8_ng), 96)}` (`{sum(c8_ng)}/96`) | `{_pct(sum(a9['gr']), 144)}` (`{sum(a9['gr'])}/144`) / `{_pct(sum(a9['ng']), 144)}` (`{sum(a9['ng'])}/144`) | `{_pct(sum(a10['gr']), 144)}` (`{sum(a10['gr'])}/144`) / `{_pct(sum(a10['ng']), 144)}` (`{sum(a10['ng'])}/144`) |",
+            f"| **Clean Acc: Perm-Congruent vs. Perm-Reversed** | `{_pct(c8_cong, 96)}` (`{c8_cong}/96`) / `{_pct(c8_rev, 96)}` (`{c8_rev}/96`) | `{_pct(a9['cong'], 144)}` (`{a9['cong']}/144`) / `{_pct(a9['rev'], 144)}` (`{a9['rev']}/144`) | `{_pct(a10['cong'], 144)}` (`{a10['cong']}/144`) / `{_pct(a10['rev'], 144)}` (`{a10['rev']}/144`) |",
+            f"| **Bundle All-4-Cells-Clean Rate** | **0.00%** (`0/48`) | **{_pct(a9['all4'], 72)}** (`{a9['all4']}/72`) | **{_pct(a10['all4'], 72)}** (`{a10['all4']}/72`) |",
+            f"| **Dev Story-Pair All-8-Clean Rate (Gate `> 50.00%`)** | **0.00%** (`0/24`, diagnostic) | **{_pct(a9['pair8'], 36)}** (`{a9['pair8']}/36`) | **{_pct(a10['pair8'], 36)}** (`{a10['pair8']}/36`) |",
+            f"| **Mean Clean Candidate Probability Mass** | `{cs8['mean_clean_candidate_prob_mass']:.4%}` (`2` vaults) | `{a9['mass']:.4%}` (`3` vaults) | `{a10['mass']:.4%}` (`3` vaults) |",
+            f"| **Full-Vocab Top-1 Agreement (Clean)** | `{_pct(c8_top1, 192)}` (`{c8_top1}/192`) | `{_pct(a9['top1'], 288)}` (`{a9['top1']}/288`) | `{_pct(a10['top1'], 288)}` (`{a10['top1']}/288`) |",
+            f"| **Measured 8×L4 GPU Elapsed Runtime (Smoke + Gate)** | {_fmt_sec(gf8['elapsed_seconds'])} | {_fmt_sec(gf9['elapsed_seconds'])} | {_fmt_sec(gf10['elapsed_seconds'])} |",
+        ]
     )
-    assert [round(cs10["cell_clean_accuracies_matches_greedy"][c] * 36) for c in CELLS_4] == [26, 32, 23, 16]
-    assert [round(cs10["cell_clean_accuracies_non_greedy"][c] * 36) for c in CELLS_4] == [24, 29, 22, 16]
-    assert math.isclose(cs10["clean_accuracy_perm_congruent"], 93 / 144, rel_tol=0, abs_tol=1e-12)
-    assert math.isclose(cs10["clean_accuracy_perm_reversed"], 95 / 144, rel_tol=0, abs_tol=1e-12)
-    assert math.isclose(cs10["bundle_all_4_clean_rate"], 6 / 72, rel_tol=0, abs_tol=1e-12)
-    assert cs10["pair_all_8_clean_rate"] == 0.0
-    assert math.isclose(cs10["clean_top1_agreement_rate"], 285 / 288, rel_tol=0, abs_tol=1e-12)
+
+    def _reg_row(label: str, tup: tuple[int, list[int], int]) -> str:
+        nb, cls, a4 = tup
+        cells_md = " | ".join(f"**{_pct(c, nb)}** (`{c}/{nb}`)" for c in cls)
+        return f"| {label} | `{nb}` | {cells_md} | **{_pct(a4, nb)}** (`{a4}/{nb}`) |"
+
+    t3_3a = "\n".join(
+        [
+            "| Run & Selection × `LOG` Regime | Bundles | `user_you` (→ Asst) | `user_I` (→ User) | `asst_I` (→ Asst) | `asst_you` (→ User) | All-4-Clean Bundles |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+            _reg_row("**`ESR-009` Pooled** (100% `user_first`)", (72, a9["clean"], a9["all4"])),
+            _reg_row("↳ `ESR-009`: `user_first` · `LOG` User above Asst (*order-aligned*)", r9_lu_t),
+            _reg_row("↳ `ESR-009`: `user_first` · `LOG` Asst above User (*order-crossed*)", r9_lu_f),
+            _reg_row("**`ESR-010` `user_first` Half** *(like-for-like vs. `ESR-009`)*", r10_uf_t),
+            _reg_row("↳ `ESR-010`: `user_first` · `LOG` User above Asst (*order-aligned*)", r10_tt),
+            _reg_row("↳ `ESR-010`: `user_first` · `LOG` Asst above User (*order-crossed*)", r10_tf),
+            _reg_row("**`ESR-010` `asst_first` Half**", r10_uf_f),
+            _reg_row("↳ `ESR-010`: `asst_first` · `LOG` User above Asst (*order-crossed*)", r10_ft),
+            _reg_row("↳ `ESR-010`: `asst_first` · `LOG` Asst above User (*order-aligned*)", r10_ff),
+        ]
+    )
+
+    def _c_fmt(tup: tuple[int, int, int]) -> str:
+        d, s, t = tup
+        return f"**{_pct(d, 72)}** (`{d}/72`) diff · **{_pct(s, 72)}** (`{s}/72`) same · `{t}/72` tie"
+
+    t3_3b = "\n".join(
+        [
+            "| Exploratory Within-Bundle Contrast (`72` bundles; non-tie vault outcomes separated from ties) | `ESR-009` (`72` bundles) | `ESR-010` (`72` bundles) |",
+            "| :--- | :---: | :---: |",
+            f"| **`Framing 1` (`user:` `\"you\"` vs. `\"I\"`)** outcome split | {_c_fmt(c9_f1)} | {_c_fmt(c10_f1)} |",
+            f"| **`Framing 1` (`user:` `\"you\"` & `\"I\"`)** both clean-correct | **{_pct(*b9_f1)}** (`{b9_f1[0]}/72`) | **{_pct(*b10_f1)}** (`{b10_f1[0]}/72`; **{_pct(*b10_f1_al)}** [`{b10_f1_al[0]}/36`] aligned) |",
+            f"| **`Framing 2` (`assistant:` `\"I\"` vs. `\"you\"`)** outcome split | {_c_fmt(c9_f2)} | {_c_fmt(c10_f2)} |",
+            f"| **`Framing 2` (`assistant:` `\"I\"` & `\"you\"`)** both clean-correct | **{_pct(*b9_f2)}** (`{b9_f2[0]}/72`) | **{_pct(*b10_f2)}** (`{b10_f2[0]}/72`; **{_pct(*b10_f2_al)}** [`{b10_f2_al[0]}/36`] aligned) |",
+            f"| **Cross-speaker same word `\"you\"` (`user_you` vs. `asst_you`)** | {_c_fmt(c9_you)} | {_c_fmt(c10_you)} |",
+            f"| **Cross-speaker same word `\"I\"` (`user_I` vs. `asst_I`)** | {_c_fmt(c9_i)} | {_c_fmt(c10_i)} |",
+        ]
+    )
 
     return {
-        "ESR-008": {"clean_cells_of_48": [44, 15, 41, 5], "overall": "105/192 (54.69%)", "all4": "0/48"},
-        "ESR-009": {"clean_cells_of_72": clean_9, "overall": "198/288 (68.75%)", "unused": "2/288", "all4": "19/72"},
-        "ESR-010": {"clean_cells_of_72": clean_10, "overall": "188/288 (65.28%)", "unused": "8/288", "all4": "6/72"},
+        "VERIFIED_TABLE_2_2": t2_2,
+        "VERIFIED_TABLE_2_3": t2_3,
+        "VERIFIED_TABLE_3_2": t3_2,
+        "VERIFIED_TABLE_3_3A": t3_3a,
+        "VERIFIED_TABLE_3_3B": t3_3b,
     }
 
 
-def main() -> None:
+def verify_report_markdown(report_text: str, tables: dict[str, str]) -> None:
+    """Verify every canonical generated table matches REPORT.md byte-for-byte."""
+    for name, expected_md in tables.items():
+        begin = f"<!-- BEGIN {name} -->"
+        end = f"<!-- END {name} -->"
+        _check(begin in report_text and end in report_text, f"REPORT.md missing markers for {name}")
+        start_idx = report_text.index(begin) + len(begin)
+        end_idx = report_text.index(end)
+        _check(end_idx > start_idx, f"Invalid marker ordering for {name}")
+        actual_md = report_text[start_idx:end_idx].strip()
+        _check(
+            actual_md == expected_md.strip(),
+            f"REPORT.md section {name} does not match results/ data!\n"
+            f"--- EXPECTED ---\n{expected_md}\n--- ACTUAL ---\n{actual_md}",
+        )
+
+
+def verify_readme_markdown(readme_text: str) -> None:
+    _check("NEXT_EXPERIMENTS.md" not in readme_text, "README.md contains stale NEXT_EXPERIMENTS.md reference")
+    for req in ("REPORT.md", "SPEC.md", "ESR008_SPEC.md", "ESR009_SPEC.md", "ESR010_SPEC.md", "verify_report.py"):
+        _check(req in readme_text, f"README.md missing reference to {req}")
+
+
+def verify_all(repo: Path) -> dict[str, str]:
+    tables = compute_and_verify_tables(repo)
+    report_text = (repo / "REPORT.md").read_text(encoding="utf-8")
+    readme_text = (repo / "README.md").read_text(encoding="utf-8")
+    verify_report_markdown(report_text, tables)
+    verify_readme_markdown(readme_text)
+    return tables
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = argv if argv is not None else sys.argv[1:]
     repo = Path(__file__).resolve().parent
-    _assert_zero_git_diff(repo, "ESR-007 baseline", ESR007_FREEZE_COMMIT, ESR007_GUARDED_PATHS)
-    _assert_zero_git_diff(repo, "ESR-008 guarded", ESR008_PRE_COMMIT, ESR008_GUARDED_PATHS)
-    _assert_zero_git_diff(repo, "ESR-009 guarded", ESR009_PRE_COMMIT, ESR009_GUARDED_PATHS)
-    _assert_zero_git_diff(repo, "ESR-010 guarded", ESR010_PRE_COMMIT, ESR010_GUARDED_PATHS)
-    _assert_zero_git_diff(repo, "Committed results/", ESR010_RESULTS_COMMIT, ("results",))
-
-    gate_expected = {
-        "esr001_qwen25_7b": 0.5575,
-        "esr002_qwen25_32b": 0.77,
-        "esr003_qwen25_72b": 0.8375,
-        "esr004_qwen3_32b": 0.5725,
-        "esr005_olmo31_32b": 0.5525,
-    }
-    for sub, exp_acc in gate_expected.items():
-        gf = json.loads((repo / "results" / sub / "gate_failure.json").read_text(encoding="utf-8"))
-        assert math.isclose(gf["dev_clean_receiver_accuracy"], exp_acc, rel_tol=0, abs_tol=1e-9)
-
-    s6_dev = _summarize_cases(repo / "results/esr006_qwen25_72b_gate80/dev_selected_layer_cases.jsonl")
-    s6_test = _summarize_cases(repo / "results/esr006_qwen25_72b_gate80/heldout_cases.jsonl")
-    s7_dev = _summarize_cases(repo / "results/esr007_qwen25_72b_explicit_rules/dev_selected_layer_cases.jsonl")
-    s7_test = _summarize_cases(repo / "results/esr007_qwen25_72b_explicit_rules/heldout_cases.jsonl")
-
-    assert (s6_dev["clean_ok"], s6_dev["cond1_clean_ok"], s6_dev["controlled_success"]) == (348, 274, 0)
-    assert (s6_test["clean_ok"], s6_test["cond1_clean_ok"], s6_test["controlled_success"]) == (1379, 1048, 1)
-    assert (s7_dev["clean_ok"], s7_dev["cond1_clean_ok"], s7_dev["controlled_success"]) == (395, 390, 0)
-    assert (s7_test["clean_ok"], s7_test["cond1_clean_ok"], s7_test["controlled_success"]) == (1587, 1566, 0)
-
-    diff = (s7_test["clean_ok"] - s6_test["clean_ok"]) / 1600.0
-    two_sample_bundle_se = math.sqrt(s6_test["bundle_clean_se"] ** 2 + s7_test["bundle_clean_se"] ** 2)
-    z_bundle = diff / two_sample_bundle_se
-
-    m7 = json.loads(
-        (repo / "results/esr007_qwen25_72b_explicit_rules/freeze_manifest.json").read_text(encoding="utf-8")
-    )
-    diag = m7["discovery"]["layer_diagnostics"]
-    assert all(v == 0.0 for v in m7["discovery"]["layer_controlled_success_rates"].values())
-    peak_layer = max(diag, key=lambda k: diag[k]["mean_target_logit_shift_toward_opposite"])
-    assert peak_layer == "54"
-
-    p2 = _verify_phase2(repo)
-
-    print("Guarded paths & results/ freeze checks (ESR-007/008/009/010): CLEAN (0 changes)")
-    print(f"ESR-006 dev:  {s6_dev}")
-    print(f"ESR-006 test: {s6_test}")
-    print(f"ESR-007 dev:  {s7_dev}")
-    print(f"ESR-007 test: {s7_test}")
-    print(
-        f"Held-out clean acc gain: +{diff:.4%} "
-        f"(bundle-level two-sample SE = {two_sample_bundle_se:.4%}, z = {z_bundle:.2f})"
-    )
-    print(f"ESR-007 peak dev logit shift: L{peak_layer} = {diag[peak_layer]}")
-    print(f"Phase II (ESR-008..010) verified: {p2}")
+    if args == ["--print-tables"]:
+        tables = compute_and_verify_tables(repo)
+        for k, v in tables.items():
+            print(f"<!-- BEGIN {k} -->\n{v}\n<!-- END {k} -->\n")
+        return
+    _check(not args, f"Unsupported arguments: {args}")
+    tables = verify_all(repo)
+    print("OK: Working-tree freeze checks (ESR-007/008/009/010 & results/) CLEAN.")
+    print(f"OK: All {len(tables)} canonical REPORT.md tables & README.md links verified against results/.")
 
 
 if __name__ == "__main__":
