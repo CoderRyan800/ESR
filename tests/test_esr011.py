@@ -261,7 +261,9 @@ def test_default_loader_path_committed_tamper_refusal_and_end_to_end_journey(
         bound.apply_defaults()
         arg_vals = list(bound.arguments.values())
         assert isinstance(arg_vals[0], esr001.ExperimentSpec)
-        loader_calls.append((arg_vals[0].experiment_id, arg_vals[1]))
+        # Validate torch.device(device_str) just as esr001.load_pinned_model_and_tokenizer does!
+        parsed_dev = torch.device(arg_vals[1])
+        loader_calls.append((arg_vals[0].experiment_id, parsed_dev.type))
         return mock_model, qwen_tokenizer, torch.device("cpu"), torch.bfloat16
 
     monkeypatch.setattr(esr011, "load_pinned_model_and_tokenizer", _fake_loader)
@@ -283,7 +285,7 @@ def test_default_loader_path_committed_tamper_refusal_and_end_to_end_journey(
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
     manifest = esr011.run_esr011_discover(repo, batch_size=5)
-    assert len(loader_calls) == 1
+    assert loader_calls == [("ESR-011", "cuda")]
     assert manifest["runtime"]["dtype"] == "torch.bfloat16"
     assert manifest["runtime"]["batch_size"] == 5
 
@@ -294,9 +296,9 @@ def test_default_loader_path_committed_tamper_refusal_and_end_to_end_journey(
     with pytest.raises(RuntimeError, match="differ from pre-discovery commit"):
         esr011.verify_esr011_freeze_before_test(repo)
 
-    # Restore clean freeze commit and verify NaN rejection + one-time held-out publication
+    # Restore clean freeze commit and verify "auto" device resolution + one-time held-out publication
     subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=repo, check=True, capture_output=True)
-    manifest2 = esr011.run_esr011_discover(repo, batch_size=5)
+    manifest2 = esr011.run_esr011_discover(repo, batch_size=5, device_arg="auto")
     assert manifest2["experiment_id"] == "ESR-011"
     subprocess.run(["git", "add", "results"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-m", "clean freeze"], cwd=repo, check=True, capture_output=True)

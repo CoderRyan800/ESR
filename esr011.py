@@ -1081,10 +1081,14 @@ def _validate_calibration_gates(
     return parity_ok, masses_ok, parses_ok, filler_ok
 
 
+def _resolve_device_str(device_arg: str) -> str:
+    return ("cuda" if torch.cuda.is_available() else "cpu") if device_arg == "auto" else device_arg
+
+
 def run_esr011_discover(
     repo_dir: Path,
     batch_size: int = 36,
-    device_arg: str = "auto",
+    device_arg: str = "cuda",
     spec: ExperimentSpec = ESR011_SPEC,
     model_and_tok: tuple[Any, Any, torch.device, torch.dtype] | None = None,
 ) -> dict[str, Any]:
@@ -1105,7 +1109,7 @@ def run_esr011_discover(
             raise RuntimeError("gate_failure.json already exists; refusing to overwrite stopped discovery")
 
         if model_and_tok is None:
-            model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(spec, device_arg)
+            model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(spec, _resolve_device_str(device_arg))
         else:
             model, tokenizer, device, dtype = model_and_tok
 
@@ -1133,8 +1137,17 @@ def run_esr011_discover(
         }
 
         # Pick two equal-length Framing 1 chalkboard_cot items for batched KV-cache vs uncached smoke check
-        f1_cot = [it for it in dev_items["assay_a_deictic"]["chalkboard_cot"] if it.cell_or_framing == "user_you"][:2]
-        kv_checks = run_kv_cache_smoke_check(model, tokenizer, f1_cot, vocab_ids["<|im_end|>"], device)
+        f1_buckets = [
+            b
+            for b in _exact_length_batches(
+                [it for it in dev_items["assay_a_deictic"]["chalkboard_cot"] if it.cell_or_framing == "user_you"],
+                batch_size=2,
+            )
+            if len(b) == 2
+        ]
+        if not f1_buckets:
+            raise RuntimeError("No equal-length Framing 1 chalkboard_cot pair found for KV-cache smoke check")
+        kv_checks = run_kv_cache_smoke_check(model, tokenizer, f1_buckets[0], vocab_ids["<|im_end|>"], device)
         smoke_payload = {
             "stage": "smoke",
             "experiment_id": spec.experiment_id,
@@ -1293,7 +1306,7 @@ def verify_esr011_freeze_before_test(repo_dir: Path, spec: ExperimentSpec = ESR0
 def run_esr011_heldout(
     repo_dir: Path,
     batch_size: int = 36,
-    device_arg: str = "auto",
+    device_arg: str = "cuda",
     spec: ExperimentSpec = ESR011_SPEC,
     model_and_tok: tuple[Any, Any, torch.device, torch.dtype] | None = None,
 ) -> dict[str, Any]:
@@ -1307,7 +1320,7 @@ def run_esr011_heldout(
         test_git = {"commit": test_commit, "object_format": "sha256", "dirty": False}
 
         if model_and_tok is None:
-            model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(spec, device_arg)
+            model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(spec, _resolve_device_str(device_arg))
         else:
             model, tokenizer, device, dtype = model_and_tok
 
@@ -1363,7 +1376,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("discover", "test"))
     parser.add_argument("--batch-size", type=int, default=36)
-    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--device", type=str, default="cuda")
     args = parser.parse_args()
     repo_dir = Path(__file__).resolve().parent
     if args.stage == "discover":
