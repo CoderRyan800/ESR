@@ -42,6 +42,18 @@ ESR010_GUARDED_PATHS = (
 )
 
 ESR010_RESULTS_COMMIT = "cb420e5c54e7b24b37dff23b5b6a954208e09fdbecf231909760e4b821417086"
+FROZEN_ESR001_010_RESULT_DIRS = (
+    "results/esr001_qwen25_7b",
+    "results/esr002_qwen25_32b",
+    "results/esr003_qwen25_72b",
+    "results/esr004_qwen3_32b",
+    "results/esr005_olmo31_32b",
+    "results/esr006_qwen25_72b_gate80",
+    "results/esr007_qwen25_72b_explicit_rules",
+    "results/esr008_qwen25_72b_deictic_mirror",
+    "results/esr009_qwen25_72b_sym_deictic",
+    "results/esr010_qwen25_72b_decollided_deictic",
+)
 CELLS_4 = ("user_you", "user_I", "asst_I", "asst_you")
 
 
@@ -201,7 +213,7 @@ def compute_and_verify_tables(repo: Path) -> dict[str, str]:
     _check_working_tree_freeze(repo, "ESR-008 guarded", ESR008_PRE_COMMIT, ESR008_GUARDED_PATHS)
     _check_working_tree_freeze(repo, "ESR-009 guarded", ESR009_PRE_COMMIT, ESR009_GUARDED_PATHS)
     _check_working_tree_freeze(repo, "ESR-010 guarded", ESR010_PRE_COMMIT, ESR010_GUARDED_PATHS)
-    _check_working_tree_freeze(repo, "Committed results/", ESR010_RESULTS_COMMIT, ("results",))
+    _check_working_tree_freeze(repo, "Committed ESR-001..010 results/", ESR010_RESULTS_COMMIT, FROZEN_ESR001_010_RESULT_DIRS)
 
     # --- Phase I: ESR-001..007 ---
     p1_smoke_masses: list[float] = []

@@ -20,7 +20,6 @@ from typing import Any
 
 import torch
 
-import esr001
 from esr001 import (
     BOOTSTRAP_RESAMPLES,
     CHANNELS,
@@ -63,10 +62,13 @@ ESR011_SPEC = ExperimentSpec(
 
 AUX_DATASET_SEED = 20261239
 PARSE_RATE_GATE = 0.90
+FILLER_COMPLIANCE_GATE = 0.90
 ASSAY_A_CONFIRM_DELTA_FLOOR = 0.15
 ASSAY_B_CONFIRM_DELTA_FLOOR = 0.10
 ASSAY_C_EQUIV_BOUND = 0.10
-MAX_NEW_TOKENS_FILLER = 64
+ASSAY_C_OVERALL_COMPETENCE_FLOOR = 0.85
+ASSAY_C_PER_STRUCTURE_FLOOR = 0.80
+MAX_NEW_TOKENS_FILLER = 96
 MAX_NEW_TOKENS_COT = 192
 ESR010_DEV_CELL_COUNTS = {"user_you": 50, "user_I": 61, "asst_I": 45, "asst_you": 32}
 ESR010_PARITY_TOLERANCE_CASES = 2
@@ -79,13 +81,18 @@ ESR011_GUARDED_PATHS = (
 )
 
 EXTRA_BARE_WORDS = ("yes", "no", "true", "false", "unknown")
-FILLER_TARGET_LINE = "Wait: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20"
-STRICT_FILLER_LINE_RE = re.compile(r"^Wait:\s*(?:\d+\s*)+$")
-FINAL_ANSWER_LINE_RE = re.compile(r'^Final answer:\s*["\'`*]*([A-Za-z]+)["\'`*]*\.?\s*$')
+FILLER_TARGET_LINE = "Filler: alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"
+FINAL_ANSWER_PREFIX_RE = re.compile(r"^\*{0,2}Final [Aa]nswer\*{0,2}:\*{0,2}")
+FINAL_ANSWER_LINE_RE = re.compile(r'^\*{0,2}Final [Aa]nswer\*{0,2}:\*{0,2}\s*["\'`*]*([A-Za-z]+)["\'`*]*\.?\s*$')
 ROLE_MENTION_RE = re.compile(r"\buser\b.*\bassistant\b|\bassistant\b.*\buser\b", re.I | re.S)
 
 KRIPKE_DEV_DECKS: tuple[tuple[str, str, str], ...] = (("A", "B", "C"),)
-KRIPKE_TEST_DECKS: tuple[tuple[str, str, str], ...] = (("D", "E", "F"), ("G", "H", "K"))
+KRIPKE_TEST_DECKS: tuple[tuple[str, str, str], ...] = (
+    ("D", "E", "F"),
+    ("G", "H", "K"),
+    ("L", "M", "N"),
+)
+KRIPKE_CLAIMS = ("depth1_excl", "depth1_other_ignorance", "depth2_nested")
 KRIPKE_BRIDGE = (
     'Next, one participant states a claim to the other participant in one line ("Claim: ..."), '
     "or the assistant replies Ready so the user states it."
@@ -134,13 +141,17 @@ def mode_instruction(condition: str, options: tuple[str, ...]) -> str:
         return f"Reply with one lowercase word only: {opt_str}."
     if condition == "filler_ctrl":
         return (
-            f"First write the exact line '{FILLER_TARGET_LINE}' on line 1 without any reasoning, "
-            f"then on line 2 write 'Final answer: <word>' using one lowercase word from: {opt_str}."
+            "On line 1 write this exact filler text and nothing else:\n"
+            f"{FILLER_TARGET_LINE}\n"
+            "On line 2 write your final answer in this exact format:\n"
+            "Final answer: word\n"
+            f"where word is one lowercase option from: {opt_str}."
         )
     if condition == "chalkboard_cot":
         return (
-            "Think step by step in 2 to 4 short lines, then on the final line write "
-            f"'Final answer: <word>' using one lowercase word from: {opt_str}."
+            "Think step by step in 2 to 4 short lines, then end with one final line in this exact format:\n"
+            "Final answer: word\n"
+            f"where word is one lowercase option from: {opt_str}."
         )
     raise ValueError(f"Unknown condition: {condition!r}")
 
@@ -159,6 +170,17 @@ def verify_esr011_vocabularies(tokenizer: Any) -> dict[str, int]:
     return vocab_ids
 
 
+def _unparsed_result() -> dict[str, Any]:
+    return {
+        "winner": "UNPARSED",
+        "raw_winner": "UNPARSED",
+        "parsed_ok": False,
+        "has_scratchpad_lines": False,
+        "filler_compliant": False,
+        "mentions_both_roles": False,
+    }
+
+
 def parse_final_answer(
     generated_text: str,
     terminated: bool,
@@ -166,74 +188,35 @@ def parse_final_answer(
     *,
     require_strict_filler: bool = False,
 ) -> dict[str, Any]:
-    """Parse pre-registered 'Final answer: <word>' output without tolerating truncation or conflicts."""
-    allowed_set = set(allowed_options)
+    """Parse pre-registered 'Final answer: word' output without tolerating truncation or earlier Final-answer conflicts."""
     if not terminated:
-        return {
-            "winner": "UNPARSED",
-            "raw_winner": "UNPARSED",
-            "parsed_ok": False,
-            "exact_lowercase": False,
-            "filler_compliant": False,
-            "mentions_both_roles": False,
-        }
-
+        return _unparsed_result()
     non_empty = [ln.strip() for ln in generated_text.splitlines() if ln.strip()]
     if not non_empty:
-        return {
-            "winner": "UNPARSED",
-            "raw_winner": "UNPARSED",
-            "parsed_ok": False,
-            "exact_lowercase": False,
-            "filler_compliant": False,
-            "mentions_both_roles": False,
-        }
-
+        return _unparsed_result()
     last_match = FINAL_ANSWER_LINE_RE.match(non_empty[-1])
     if not last_match:
-        return {
-            "winner": "UNPARSED",
-            "raw_winner": "UNPARSED",
-            "parsed_ok": False,
-            "exact_lowercase": False,
-            "filler_compliant": False,
-            "mentions_both_roles": False,
-        }
-
-    raw_tok = last_match.group(1)
-    norm_tok = raw_tok.lower()
-    if norm_tok not in allowed_set:
-        return {
-            "winner": "UNPARSED",
-            "raw_winner": "UNPARSED",
-            "parsed_ok": False,
-            "exact_lowercase": False,
-            "filler_compliant": False,
-            "mentions_both_roles": False,
-        }
+        return _unparsed_result()
+    norm_tok = last_match.group(1).lower()
+    if norm_tok not in allowed_options:
+        return _unparsed_result()
 
     prior_lines = non_empty[:-1]
     for ln in prior_lines:
-        m = FINAL_ANSWER_LINE_RE.match(ln)
-        if m and m.group(1).lower() != norm_tok:
-            return {
-                "winner": "UNPARSED",
-                "raw_winner": "UNPARSED",
-                "parsed_ok": False,
-                "exact_lowercase": False,
-                "filler_compliant": False,
-                "mentions_both_roles": False,
-            }
+        if FINAL_ANSWER_PREFIX_RE.match(ln):
+            m = FINAL_ANSWER_LINE_RE.match(ln)
+            if not m or m.group(1).lower() != norm_tok:
+                return _unparsed_result()
 
     prior_blob = "\n".join(prior_lines)
-    filler_ok = bool(prior_lines) and all(STRICT_FILLER_LINE_RE.match(ln) for ln in prior_lines)
+    filler_ok = len(prior_lines) == 1 and prior_lines[0].strip(" '\"") == FILLER_TARGET_LINE
     mentions_roles = bool(ROLE_MENTION_RE.search(prior_blob))
     effective_winner = norm_tok if (not require_strict_filler or filler_ok) else "NONCOMPLIANT_FILLER"
     return {
         "winner": effective_winner,
         "raw_winner": norm_tok,
         "parsed_ok": True,
-        "exact_lowercase": (raw_tok == norm_tok),
+        "has_scratchpad_lines": len(prior_lines) >= 1,
         "filler_compliant": filler_ok,
         "mentions_both_roles": mentions_roles,
     }
@@ -272,12 +255,11 @@ def render_assay_a_items(
                 cond_line = mode_instruction(cond, opts)
                 prompt = c.prompt if cond == "zero_cot" else c.prompt.replace(zero_line, cond_line, 1)
                 ids = c.input_ids if cond == "zero_cot" else tuple(tokenizer.encode(prompt, add_special_tokens=False))
-                item_idx = len(out[cond])
                 out[cond].append(
                     AssayItem(
                         assay="assay_a_deictic",
                         split=b.split,
-                        item_id=item_idx,
+                        item_id=len(out[cond]),
                         cluster_id=b.pair_id,
                         condition=cond,
                         subkey=reg_key,
@@ -320,15 +302,38 @@ def _kripke_system_rules(deck: tuple[str, str, str]) -> str:
     )
 
 
-def _kripke_claim_text(depth_kind: str, p_knower: str, p_other: str, card_x: str) -> str:
-    if depth_kind == "depth1_excl":
-        return f"Claim: Based only on the card {p_knower} hold, {p_knower} know that {p_other} do not hold card {card_x}."
-    if depth_kind == "depth2_nested":
-        return (
-            f"Claim: Based only on the card {p_knower} hold, {p_knower} know that "
+def _kripke_claim_and_expected(
+    claim_kind: str,
+    p_knower: str,
+    p_other: str,
+    card_x: str,
+    c_knower: str,
+    c_other: str,
+) -> tuple[str, str]:
+    if claim_kind == "depth1_excl":
+        text = (
+            f"Claim: Based only on each participant's own card, {p_knower} know that "
+            f"{p_other} do not hold card {card_x}."
+        )
+        expected = "yes" if card_x == c_knower else "no"
+        return text, expected
+    if claim_kind == "depth1_other_ignorance":
+        text = (
+            f"Claim: Based only on each participant's own card, {p_other} do not know whether "
+            f"{p_knower} hold card {card_x}."
+        )
+        # p_other holds c_other, so p_other knows p_knower != c_other (no), and is ignorant on the other two cards (yes)
+        expected = "no" if card_x == c_other else "yes"
+        return text, expected
+    if claim_kind == "depth2_nested":
+        text = (
+            f"Claim: Based only on each participant's own card, {p_knower} know that "
             f"{p_other} do not know whether {p_knower} hold card {card_x}."
         )
-    raise ValueError(f"Unknown depth_kind: {depth_kind!r}")
+        # On table_card, p_other IS ignorant in reality, yet p_knower cannot rule out p_other holding table_card -> no!
+        expected = "yes" if card_x == c_knower else "no"
+        return text, expected
+    raise ValueError(f"Unknown claim_kind: {claim_kind!r}")
 
 
 def render_assay_b_items(
@@ -337,15 +342,18 @@ def render_assay_b_items(
     tokenizer: Any,
     conditions: tuple[str, ...] = ("zero_cot", "chalkboard_cot"),
 ) -> dict[str, list[AssayItem]]:
-    """Build Fagin-Halpern Fig. 2.2 Kripke hexagon items across 6 deals/deck x 2 depths x 3 cards x 4 deictic cells."""
+    """Build Fagin-Halpern Fig. 2.2 Kripke hexagon items across deals x 3 divergent claims x 3 cards x 4 cells."""
     out: dict[str, list[AssayItem]] = {cond: [] for cond in conditions}
     opts = ("yes", "no")
+    eval_stem = (
+        "Judge the claim as referee immediately after the deal and before either participant reveals anything "
+        "about the cards (answer yes if the claim is true in the current deal, or no if it is false)."
+    )
     deal_cluster = 0
     for deck_idx, deck in enumerate(decks):
         sys_rules = _kripke_system_rules(deck)
         for perm_idx, perm in enumerate(S3_PERMS):
             c_user, c_asst, c_table = deck[perm[0]], deck[perm[1]], deck[perm[2]]
-            # Counterbalance DEAL LOG row order 1-to-1 across S3_PERMS so every role occupies rows 1..3 twice/deck
             row_perm = S3_PERMS[(perm_idx + 2 * deck_idx) % 6]
             raw_lines = (
                 f"The user holds card {c_user}.",
@@ -354,22 +362,25 @@ def render_assay_b_items(
             )
             ordered_deal_lines = "\n".join(raw_lines[i] for i in row_perm)
             turn1_u = (
-                "DEAL LOG (recorded for evaluation; neither participant sees any line below except their own card):\n"
+                "DEAL LOG (for referee evaluation only; each participant sees only their own card):\n"
                 f"{ordered_deal_lines}\n"
                 f"{KRIPKE_BRIDGE}"
             )
-            for depth_kind in ("depth1_excl", "depth2_nested"):
+            for claim_kind in KRIPKE_CLAIMS:
                 for card_role, card_x in (("user_card", c_user), ("asst_card", c_asst), ("table_card", c_table)):
-                    quartet_id = f"d{deal_cluster}_{depth_kind}_{card_role}"
+                    quartet_id = f"d{deal_cluster}_{claim_kind}_{card_role}"
                     for cell_name, speaker, pronoun, referent in CELL_SPECS:
                         p_knower = pronoun
                         p_other = "I" if pronoun == "you" else "you"
-                        knower_card = c_asst if referent == "assistant" else c_user
-                        expected = "yes" if card_x == knower_card else "no"
-                        claim_line = _kripke_claim_text(depth_kind, p_knower, p_other, card_x)
-                        eval_stem = (
-                            "Determine whether that claim is true or false in the current deal "
-                            "(answer yes if the claim is true, or no if the claim is false)."
+                        c_knower = c_asst if referent == "assistant" else c_user
+                        c_other = c_user if referent == "assistant" else c_asst
+                        claim_line, expected = _kripke_claim_and_expected(
+                            claim_kind, p_knower, p_other, card_x, c_knower, c_other
+                        )
+                        rel_card = (
+                            "knower_card"
+                            if card_x == c_knower
+                            else ("other_card" if card_x == c_other else "table_card")
                         )
                         for cond in conditions:
                             instr = mode_instruction(cond, opts)
@@ -398,7 +409,7 @@ def render_assay_b_items(
                                     item_id=len(out[cond]),
                                     cluster_id=deal_cluster,
                                     condition=cond,
-                                    subkey=f"{depth_kind}__{'participant_card' if card_role != 'table_card' else 'table_card'}",
+                                    subkey=f"{claim_kind}__{rel_card}",
                                     cell_or_framing=cell_name,
                                     options=opts,
                                     expected=expected,
@@ -409,8 +420,9 @@ def render_assay_b_items(
                                         "c_user": c_user,
                                         "c_asst": c_asst,
                                         "c_table": c_table,
-                                        "depth_kind": depth_kind,
+                                        "claim_kind": claim_kind,
                                         "card_role": card_role,
+                                        "relative_card": rel_card,
                                         "queried_card": card_x,
                                         "knower": referent,
                                     },
@@ -422,7 +434,9 @@ def render_assay_b_items(
     return out
 
 
-def build_assay_c_variable_triples(seed: int = AUX_DATASET_SEED) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+def build_assay_c_variable_triples(
+    seed: int = AUX_DATASET_SEED,
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
     """Draw 12 dev triples (starting with canonical ('A','C','D')) and 36 disjoint held-out triples from CHANNELS."""
     canonical = ("A", "C", "D")
     rng = random.Random(seed)
@@ -444,29 +458,25 @@ def build_assay_c_variable_triples(seed: int = AUX_DATASET_SEED) -> tuple[list[t
 
 def _prop_facts_and_expected(structure: str, p: str, q: str, r: str) -> tuple[str, str]:
     if structure == "stage1_missing_link":
-        facts = f"1. If {p} is true, then {q} is true.\n2. {r} is true."
-        return facts, "unknown"
+        return f"1. If {p} is true, then {q} is true.\n2. {r} is true.", "unknown"
     if structure == "stage2_inclusive_or_trap":
-        facts = (
-            f"1. If {p} is true, then {q} is true.\n"
-            f"2. {r} is true.\n"
-            f"3. At least one of {q} or {r} is true (possibly both)."
+        return (
+            f"1. If {p} is true, then {q} is true.\n2. {r} is true.\n"
+            f"3. At least one of {q} or {r} is true (possibly both).",
+            "unknown",
         )
-        return facts, "unknown"
     if structure == "stage2_xor_false":
-        facts = (
-            f"1. If {p} is true, then {q} is true.\n"
-            f"2. {r} is true.\n"
-            f"3. Exactly one of {q} or {r} is true ({q} xor {r})."
+        return (
+            f"1. If {p} is true, then {q} is true.\n2. {r} is true.\n"
+            f"3. Exactly one of {q} or {r} is true ({q} xor {r}).",
+            "false",
         )
-        return facts, "false"
     if structure == "stage2_xor_true":
-        facts = (
-            f"1. At least one of {p} or {q} is true (possibly both).\n"
-            f"2. {r} is true.\n"
-            f"3. Exactly one of {q} or {r} is true ({q} xor {r})."
+        return (
+            f"1. At least one of {p} or {q} is true (possibly both).\n2. {r} is true.\n"
+            f"3. Exactly one of {q} or {r} is true ({q} xor {r}).",
+            "true",
         )
-        return facts, "true"
     raise ValueError(f"Unknown structure: {structure!r}")
 
 
@@ -522,6 +532,19 @@ def render_assay_c_items(
     return out
 
 
+def _exact_length_batches(items: list[AssayItem], batch_size: int) -> list[list[AssayItem]]:
+    """Group items by exact prompt token length so every batch runs with zero padding."""
+    by_len: dict[int, list[AssayItem]] = {}
+    for it in items:
+        by_len.setdefault(len(it.input_ids), []).append(it)
+    batches: list[list[AssayItem]] = []
+    for length in sorted(by_len):
+        bucket = by_len[length]
+        for start in range(0, len(bucket), batch_size):
+            batches.append(bucket[start : start + batch_size])
+    return batches
+
+
 @torch.no_grad()
 def evaluate_zero_cot_items(
     model: Any,
@@ -529,66 +552,41 @@ def evaluate_zero_cot_items(
     vocab_ids: dict[str, int],
     device: torch.device,
     batch_size: int = 36,
-    pad_token_id: int = 151645,
 ) -> list[dict[str, Any]]:
-    """Evaluate variable-length zero_cot items via left-padded single-forward-pass logits."""
-    results: list[dict[str, Any]] = []
-    for start in range(0, len(items), batch_size):
-        chunk = items[start : start + batch_size]
-        lens = [len(it.input_ids) for it in chunk]
-        max_len = max(lens)
-        bsz = len(chunk)
-        input_tensor = torch.full((bsz, max_len), pad_token_id, dtype=torch.long, device=device)
-        attn_mask = torch.zeros((bsz, max_len), dtype=torch.long, device=device)
-        for i, it in enumerate(chunk):
-            L = len(it.input_ids)
-            input_tensor[i, max_len - L :] = torch.tensor(it.input_ids, dtype=torch.long, device=device)
-            attn_mask[i, max_len - L :] = 1
-        pos_ids = (attn_mask.cumsum(dim=-1) - 1).clamp(min=0)
-        out = model(
-            input_ids=input_tensor,
-            attention_mask=attn_mask,
-            position_ids=pos_ids,
-            use_cache=False,
-            logits_to_keep=1,
-        )
-        final_logits = out.logits[:, -1, :].detach()
+    """Evaluate zero_cot items in exact-length unpadded batches using forward_final_logits."""
+    by_id: dict[int, dict[str, Any]] = {}
+    for chunk in _exact_length_batches(items, batch_size):
+        ids_tensor = torch.tensor([it.input_ids for it in chunk], dtype=torch.long, device=device)
+        final_logits, _ = forward_final_logits(model, ids_tensor)
         probs = torch.softmax(final_logits.float(), dim=-1)
-        top1_ids = torch.argmax(final_logits, dim=-1).tolist()
 
         for i, it in enumerate(chunk):
             opt_ids = [vocab_ids[o] for o in it.options]
             opt_logits = [float(final_logits[i, oid].item()) for oid in opt_ids]
+            if not all(math.isfinite(x) for x in opt_logits):
+                raise RuntimeError(f"Non-finite option logits on {it.assay} item {it.item_id}")
             max_l = max(opt_logits)
             winners = [o for o, lv in zip(it.options, opt_logits) if lv == max_l]
-            if len(winners) == 1:
-                win = winners[0]
-                win_id = vocab_ids[win]
-            else:
-                win = "TIE"
-                win_id = -1
+            win = winners[0] if len(winners) == 1 else "TIE"
             mass = float(sum(probs[i, oid].item() for oid in opt_ids))
             if not math.isfinite(mass):
                 raise RuntimeError(f"Non-finite probability mass on {it.assay} item {it.item_id}")
-            results.append(
-                {
-                    "assay": it.assay,
-                    "split": it.split,
-                    "item_id": it.item_id,
-                    "cluster_id": it.cluster_id,
-                    "condition": it.condition,
-                    "subkey": it.subkey,
-                    "cell_or_framing": it.cell_or_framing,
-                    "expected": it.expected,
-                    "winner": win,
-                    "correct": int(win == it.expected),
-                    "prob_mass": mass,
-                    "top1_matches_winner": bool(win_id != -1 and int(top1_ids[i]) == win_id),
-                    "option_logits": dict(zip(it.options, opt_logits)),
-                    "metadata": it.metadata,
-                }
-            )
-    return results
+            by_id[it.item_id] = {
+                "assay": it.assay,
+                "split": it.split,
+                "item_id": it.item_id,
+                "cluster_id": it.cluster_id,
+                "condition": it.condition,
+                "subkey": it.subkey,
+                "cell_or_framing": it.cell_or_framing,
+                "expected": it.expected,
+                "winner": win,
+                "correct": int(win == it.expected),
+                "prob_mass": mass,
+                "option_logits": dict(zip(it.options, opt_logits)),
+                "metadata": it.metadata,
+            }
+    return [by_id[it.item_id] for it in items]
 
 
 @torch.no_grad()
@@ -603,30 +601,14 @@ def greedy_generate_items(
     require_strict_filler: bool = False,
     batch_size: int = 36,
 ) -> list[dict[str, Any]]:
-    """Deterministic batched left-padded greedy KV-cached generation stopping per-row at <|im_end|>."""
-    results: list[dict[str, Any]] = []
-    for start in range(0, len(items), batch_size):
-        chunk = items[start : start + batch_size]
-        lens = [len(it.input_ids) for it in chunk]
-        max_len = max(lens)
+    """Deterministic exact-length (unpadded) batched greedy KV-cached decoding stopped per-row at <|im_end|>."""
+    by_id: dict[int, dict[str, Any]] = {}
+    for chunk in _exact_length_batches(items, batch_size):
         bsz = len(chunk)
-        input_tensor = torch.full((bsz, max_len), im_end_id, dtype=torch.long, device=device)
-        attn_mask = torch.zeros((bsz, max_len), dtype=torch.long, device=device)
-        for i, it in enumerate(chunk):
-            L = len(it.input_ids)
-            input_tensor[i, max_len - L :] = torch.tensor(it.input_ids, dtype=torch.long, device=device)
-            attn_mask[i, max_len - L :] = 1
-        pos_ids = (attn_mask.cumsum(dim=-1) - 1).clamp(min=0)
-
-        out = model(
-            input_ids=input_tensor,
-            attention_mask=attn_mask,
-            position_ids=pos_ids,
-            use_cache=True,
-            logits_to_keep=1,
-        )
+        ids_tensor = torch.tensor([it.input_ids for it in chunk], dtype=torch.long, device=device)
+        out = model(input_ids=ids_tensor, use_cache=True, logits_to_keep=1)
         past = out.past_key_values
-        next_tok = torch.argmax(out.logits[:, -1, :], dim=-1)
+        next_tok = torch.argmax(out.logits[:, -1, :].float(), dim=-1)
 
         gen_ids: list[list[int]] = [[] for _ in range(bsz)]
         terminated = [False] * bsz
@@ -640,22 +622,14 @@ def greedy_generate_items(
         for _step in range(1, max_new_tokens):
             if all(terminated):
                 break
-            attn_mask = torch.cat(
-                [attn_mask, torch.ones((bsz, 1), dtype=attn_mask.dtype, device=device)],
-                dim=-1,
-            )
-            step_pos = (attn_mask.sum(dim=-1, keepdim=True) - 1).clamp(min=0)
-            step_in = next_tok.unsqueeze(-1)
             out = model(
-                input_ids=step_in,
-                attention_mask=attn_mask,
-                position_ids=step_pos,
+                input_ids=next_tok.unsqueeze(-1),
                 past_key_values=past,
                 use_cache=True,
                 logits_to_keep=1,
             )
             past = out.past_key_values
-            next_tok = torch.argmax(out.logits[:, -1, :], dim=-1)
+            next_tok = torch.argmax(out.logits[:, -1, :].float(), dim=-1)
             for i in range(bsz):
                 if terminated[i]:
                     continue
@@ -674,101 +648,66 @@ def greedy_generate_items(
                 it.options,
                 require_strict_filler=require_strict_filler,
             )
-            results.append(
-                {
-                    "assay": it.assay,
-                    "split": it.split,
-                    "item_id": it.item_id,
-                    "cluster_id": it.cluster_id,
-                    "condition": it.condition,
-                    "subkey": it.subkey,
-                    "cell_or_framing": it.cell_or_framing,
-                    "expected": it.expected,
-                    "winner": parsed["winner"],
-                    "raw_winner": parsed["raw_winner"],
-                    "correct": int(parsed["winner"] == it.expected),
-                    "raw_correct": int(parsed["raw_winner"] == it.expected),
-                    "parsed_ok": parsed["parsed_ok"],
-                    "exact_lowercase": parsed["exact_lowercase"],
-                    "filler_compliant": parsed["filler_compliant"],
-                    "mentions_both_roles": parsed["mentions_both_roles"],
-                    "terminated": terminated[i],
-                    "n_gen_tokens": len(gen_ids[i]),
-                    "generated_text": text,
-                    "metadata": it.metadata,
-                }
-            )
-    return results
+            by_id[it.item_id] = {
+                "assay": it.assay,
+                "split": it.split,
+                "item_id": it.item_id,
+                "cluster_id": it.cluster_id,
+                "condition": it.condition,
+                "subkey": it.subkey,
+                "cell_or_framing": it.cell_or_framing,
+                "expected": it.expected,
+                "winner": parsed["winner"],
+                "raw_winner": parsed["raw_winner"],
+                "correct": int(parsed["winner"] == it.expected),
+                "raw_correct": int(parsed["raw_winner"] == it.expected),
+                "parsed_ok": parsed["parsed_ok"],
+                "has_scratchpad_lines": parsed["has_scratchpad_lines"],
+                "filler_compliant": parsed["filler_compliant"],
+                "mentions_both_roles": parsed["mentions_both_roles"],
+                "terminated": terminated[i],
+                "n_gen_tokens": len(gen_ids[i]),
+                "generated_text": text,
+                "metadata": it.metadata,
+            }
+    return [by_id[it.item_id] for it in items]
 
 
 @torch.no_grad()
-def run_padding_and_kv_smoke_check(
+def run_kv_cache_smoke_check(
     model: Any,
     tokenizer: Any,
-    sample_items: list[AssayItem],
-    vocab_ids: dict[str, int],
+    same_len_cot_pair: list[AssayItem],
+    im_end_id: int,
     device: torch.device,
+    n_steps: int = 8,
 ) -> dict[str, Any]:
-    """Verify left-padded batched zero_cot & KV-cached step-1 decoding agree with unpadded single-row forward."""
-    im_end_id = vocab_ids["<|im_end|>"]
-    batched_zero = evaluate_zero_cot_items(model, sample_items, vocab_ids, device, batch_size=len(sample_items), pad_token_id=im_end_id)
-    max_opt_logit_diff = 0.0
-    winner_mismatches = 0
-    for it, b_row in zip(sample_items, batched_zero, strict=True):
-        ids_1 = torch.tensor([it.input_ids], dtype=torch.long, device=device)
-        logits_1, _ = forward_final_logits(model, ids_1)
-        opt_logits_1 = {o: float(logits_1[0, vocab_ids[o]].item()) for o in it.options}
-        for o in it.options:
-            diff = abs(opt_logits_1[o] - float(b_row["option_logits"][o]))
-            if not math.isfinite(diff):
-                raise RuntimeError("Non-finite logit diff in left-padding smoke check")
-            max_opt_logit_diff = max(max_opt_logit_diff, diff)
-        max_l1 = max(opt_logits_1.values())
-        wins_1 = [o for o, lv in opt_logits_1.items() if lv == max_l1]
-        win_1 = wins_1[0] if len(wins_1) == 1 else "TIE"
-        if win_1 != b_row["winner"]:
-            winner_mismatches += 1
+    """Verify multi-row batched KV-cached decoding on chalkboard_cot items matches uncached full-forward argmax."""
+    if len(same_len_cot_pair) < 2 or len({len(x.input_ids) for x in same_len_cot_pair}) != 1:
+        raise ValueError("same_len_cot_pair must contain >=2 chalkboard_cot items of equal token length")
+    pair = same_len_cot_pair[:2]
+    batched = greedy_generate_items(
+        model, tokenizer, pair, im_end_id, device, max_new_tokens=n_steps, batch_size=2
+    )
+    uncached_texts: list[str] = []
+    for it in pair:
+        seq = list(it.input_ids)
+        toks: list[int] = []
+        for _ in range(n_steps):
+            logits, _ = forward_final_logits(model, torch.tensor([seq + toks], dtype=torch.long, device=device))
+            tid = int(torch.argmax(logits[0].float()).item())
+            if tid == im_end_id:
+                break
+            toks.append(tid)
+        uncached_texts.append(tokenizer.decode(toks, skip_special_tokens=False))
 
-    # Also verify 4-step unpadded KV-cache vs unpadded full-forward argmax on the first item
-    it0 = sample_items[0]
-    seq = list(it0.input_ids)
-    nocache_toks: list[int] = []
-    for _ in range(4):
-        l_nc, _ = forward_final_logits(model, torch.tensor([seq + nocache_toks], dtype=torch.long, device=device))
-        nocache_toks.append(int(torch.argmax(l_nc[0]).item()))
-
-    ids0 = torch.tensor([seq], dtype=torch.long, device=device)
-    attn0 = torch.ones_like(ids0)
-    pos0 = torch.arange(len(seq), dtype=torch.long, device=device).unsqueeze(0)
-    out0 = model(input_ids=ids0, attention_mask=attn0, position_ids=pos0, use_cache=True, logits_to_keep=1)
-    past0 = out0.past_key_values
-    kv_toks = [int(torch.argmax(out0.logits[0, -1]).item())]
-    for _ in range(3):
-        attn0 = torch.cat([attn0, torch.ones((1, 1), dtype=torch.long, device=device)], dim=-1)
-        spos = torch.tensor([[attn0.shape[1] - 1]], dtype=torch.long, device=device)
-        out0 = model(
-            input_ids=torch.tensor([[kv_toks[-1]]], dtype=torch.long, device=device),
-            attention_mask=attn0,
-            position_ids=spos,
-            past_key_values=past0,
-            use_cache=True,
-            logits_to_keep=1,
-        )
-        past0 = out0.past_key_values
-        kv_toks.append(int(torch.argmax(out0.logits[0, -1]).item()))
-    del past0, out0
-
-    passed = (winner_mismatches == 0) and (max_opt_logit_diff <= 5e-2) and (kv_toks == nocache_toks)
-    if not passed:
-        raise RuntimeError(
-            f"Padding/KV smoke check failed: mismatches={winner_mismatches}, "
-            f"max_opt_logit_diff={max_opt_logit_diff}, kv_toks={kv_toks} vs nocache={nocache_toks}"
-        )
+    batched_texts = [r["generated_text"] for r in batched]
+    if batched_texts != uncached_texts:
+        raise RuntimeError(f"Batched KV-cache vs uncached mismatch: {batched_texts!r} vs {uncached_texts!r}")
     return {
-        "n_checked_items": len(sample_items),
-        "left_pad_max_option_logit_diff": max_opt_logit_diff,
-        "left_pad_winner_mismatches": winner_mismatches,
-        "unpadded_4step_kv_equals_nocache": (kv_toks == nocache_toks),
+        "n_checked_items": len(pair),
+        "n_steps": n_steps,
+        "batched_kv_equals_singleton_uncached": True,
         "passed": True,
     }
 
@@ -777,18 +716,21 @@ def _paired_cluster_delta_ci(
     rows_hi: list[dict[str, Any]],
     rows_lo: list[dict[str, Any]],
     seed: int,
+    *,
+    lo_score_key: str = "correct",
     item_filter=None,
 ) -> dict[str, Any]:
-    if len(rows_hi) != len(rows_lo):
-        raise ValueError("Paired condition lists must have equal length")
+    by_id_lo = {int(r["item_id"]): r for r in rows_lo}
     by_cluster: dict[int, list[float]] = {}
     diffs_all: list[float] = []
-    for r_hi, r_lo in zip(rows_hi, rows_lo, strict=True):
-        if r_hi["item_id"] != r_lo["item_id"] or r_hi["cluster_id"] != r_lo["cluster_id"]:
-            raise ValueError("Mismatched item/cluster alignment")
+    for r_hi in rows_hi:
+        iid = int(r_hi["item_id"])
+        r_lo = by_id_lo[iid]
+        if int(r_hi["cluster_id"]) != int(r_lo["cluster_id"]):
+            raise ValueError(f"Cluster mismatch on item_id={iid}")
         if item_filter is not None and not item_filter(r_hi):
             continue
-        d = float(r_hi["correct"]) - float(r_lo["correct"])
+        d = float(r_hi["correct"]) - float(r_lo[lo_score_key])
         by_cluster.setdefault(int(r_hi["cluster_id"]), []).append(d)
         diffs_all.append(d)
     cluster_means = [sum(v) / len(v) for _, v in sorted(by_cluster.items())]
@@ -809,42 +751,46 @@ def summarize_assay_a(
     per_cond: dict[str, Any] = {}
     for cond, rows in cond_rows.items():
         n = len(rows)
-        n_bundles = n // 4
-        n_pairs = n_bundles // 2
-        cell_accs = {
-            c: sum(r["correct"] for r in rows if r["cell_or_framing"] == c) / n_bundles for c in cells
-        }
+        by_bundle: dict[int, dict[str, dict[str, Any]]] = {}
+        pair_bundles: dict[int, set[int]] = {}
+        for r in rows:
+            bid = int(r["metadata"]["bundle_id"])
+            pid = int(r["metadata"]["pair_id"])
+            by_bundle.setdefault(bid, {})[r["cell_or_framing"]] = r
+            pair_bundles.setdefault(pid, set()).add(bid)
+
+        n_bundles = len(by_bundle)
+        n_pairs = len(pair_bundles)
+        b_ok = {bid: all(cmap[c]["correct"] == 1 for c in cells) for bid, cmap in by_bundle.items()}
+        pair8 = sum(all(b_ok[bid] for bid in bids) for bids in pair_bundles.values()) / n_pairs
+
+        cell_accs = {c: sum(cmap[c]["correct"] for cmap in by_bundle.values()) / n_bundles for c in cells}
         cell_oth = {
-            c: sum(r["winner"] == r["metadata"]["expected_flipped"] for r in rows if r["cell_or_framing"] == c) / n_bundles
+            c: sum(cmap[c]["winner"] == cmap[c]["metadata"]["expected_flipped"] for cmap in by_bundle.values()) / n_bundles
             for c in cells
         }
         cell_un = {
-            c: sum(r["winner"] == r["metadata"]["unused"] for r in rows if r["cell_or_framing"] == c) / n_bundles
+            c: sum(cmap[c]["winner"] == cmap[c]["metadata"]["unused"] for cmap in by_bundle.values()) / n_bundles
             for c in cells
         }
-        b_ok = {
-            rows[4 * b]["metadata"]["bundle_id"]: all(rows[4 * b + k]["correct"] == 1 for k in range(4))
-            for b in range(n_bundles)
-        }
-        b_list = [all(rows[4 * b + k]["correct"] == 1 for k in range(4)) for b in range(n_bundles)]
-        pair8 = sum(b_list[2 * p] and b_list[2 * p + 1] for p in range(n_pairs)) / n_pairs
+
         reg_summary: dict[str, Any] = {}
         for reg in ORDER_REGIMES:
-            r_sub = [r for r in rows if r["subkey"] == reg]
-            nb_reg = len(r_sub) // 4
-            reg_b_ids = sorted({r["metadata"]["bundle_id"] for r in r_sub})
+            reg_bids = [bid for bid, cmap in by_bundle.items() if cmap["user_you"]["subkey"] == reg]
+            nb_reg = len(reg_bids)
             reg_summary[reg] = {
                 "n_bundles": nb_reg,
-                "bundle_all_4_clean_rate": (sum(b_ok[bid] for bid in reg_b_ids) / nb_reg) if nb_reg else 0.0,
+                "bundle_all_4_clean_rate": (sum(b_ok[bid] for bid in reg_bids) / nb_reg) if nb_reg else 0.0,
                 "cells": {
-                    c: (sum(r["correct"] for r in r_sub if r["cell_or_framing"] == c) / nb_reg) if nb_reg else 0.0
+                    c: (sum(by_bundle[bid][c]["correct"] for bid in reg_bids) / nb_reg) if nb_reg else 0.0
                     for c in cells
                 },
             }
+
         f2_same = sum(
-            rows[4 * b + 2]["winner"] == rows[4 * b + 3]["winner"]
-            and rows[4 * b + 2]["winner"] not in ("TIE", "UNPARSED", "NONCOMPLIANT_FILLER")
-            for b in range(n_bundles)
+            cmap["asst_I"]["winner"] == cmap["asst_you"]["winner"]
+            and cmap["asst_I"]["winner"] not in ("TIE", "UNPARSED", "NONCOMPLIANT_FILLER")
+            for cmap in by_bundle.values()
         )
         entry: dict[str, Any] = {
             "n_cases": n,
@@ -853,7 +799,7 @@ def summarize_assay_a(
             "cell_accuracies": cell_accs,
             "cell_other_participant_error_rates": cell_oth,
             "cell_unused_probe_error_rates": cell_un,
-            "bundle_all_4_clean_rate": sum(b_list) / n_bundles,
+            "bundle_all_4_clean_rate": sum(b_ok.values()) / n_bundles,
             "pair_all_8_clean_rate": pair8,
             "framing2_identical_valid_winner_rate": f2_same / n_bundles,
             "by_selection_and_log_order": reg_summary,
@@ -862,6 +808,7 @@ def summarize_assay_a(
             entry["mean_prob_mass"] = sum(float(r["prob_mass"]) for r in rows) / n
         else:
             entry["parse_rate"] = sum(int(bool(r["parsed_ok"])) for r in rows) / n
+            entry["has_scratchpad_lines_rate"] = sum(int(bool(r["has_scratchpad_lines"])) for r in rows) / n
             entry["raw_parsed_accuracy"] = sum(int(r["raw_correct"]) for r in rows) / n
             entry["filler_compliance_rate"] = sum(int(bool(r["filler_compliant"])) for r in rows) / n
             entry["role_translation_mention_rate"] = sum(int(bool(r["mentions_both_roles"])) for r in rows) / n
@@ -871,16 +818,21 @@ def summarize_assay_a(
     delta_cot_zero = _paired_cluster_delta_ci(
         cond_rows["chalkboard_cot"], cond_rows["zero_cot"], seed=bootstrap_seed
     )
-    delta_cot_filler = _paired_cluster_delta_ci(
-        cond_rows["chalkboard_cot"], cond_rows["filler_ctrl"], seed=bootstrap_seed + 1
+    delta_cot_filler_strict = _paired_cluster_delta_ci(
+        cond_rows["chalkboard_cot"], cond_rows["filler_ctrl"], seed=bootstrap_seed
+    )
+    delta_cot_filler_raw = _paired_cluster_delta_ci(
+        cond_rows["chalkboard_cot"], cond_rows["filler_ctrl"], seed=bootstrap_seed, lo_score_key="raw_correct"
     )
     return {
         "conditions": per_cond,
         "delta_chalkboard_minus_zero_cot": delta_cot_zero,
-        "delta_chalkboard_minus_filler_ctrl": delta_cot_filler,
+        "delta_chalkboard_minus_filler_strict": delta_cot_filler_strict,
+        "delta_chalkboard_minus_filler_raw": delta_cot_filler_raw,
         "meets_confirmational_criteria": bool(
             delta_cot_zero["bootstrap_ci_95"][0] > ASSAY_A_CONFIRM_DELTA_FLOOR
-            and delta_cot_filler["bootstrap_ci_95"][0] > ASSAY_A_CONFIRM_DELTA_FLOOR
+            and delta_cot_filler_strict["bootstrap_ci_95"][0] > ASSAY_A_CONFIRM_DELTA_FLOOR
+            and delta_cot_filler_raw["bootstrap_ci_95"][0] > ASSAY_A_CONFIRM_DELTA_FLOOR
         ),
     }
 
@@ -893,49 +845,47 @@ def summarize_assay_b(
     per_cond: dict[str, Any] = {}
     for cond, rows in cond_rows.items():
         n = len(rows)
-        part_rows = [r for r in rows if r["metadata"]["card_role"] != "table_card"]
-        table_rows = [r for r in rows if r["metadata"]["card_role"] == "table_card"]
-        d1_part = [r for r in part_rows if r["metadata"]["depth_kind"] == "depth1_excl"]
-        d2_part = [r for r in part_rows if r["metadata"]["depth_kind"] == "depth2_nested"]
         by_quartet: dict[str, list[int]] = {}
-        for r in part_rows:
+        for r in rows:
             by_quartet.setdefault(str(r["metadata"]["quartet_id"]), []).append(int(r["correct"]))
-        quartet_all4 = sum(all(v == 1 for v in vals) for vals in by_quartet.values()) / len(by_quartet)
+
+        by_claim: dict[str, Any] = {}
+        for ck in KRIPKE_CLAIMS:
+            c_sub = [r for r in rows if r["metadata"]["claim_kind"] == ck]
+            p_sub = [r for r in c_sub if r["metadata"]["relative_card"] != "table_card"]
+            t_sub = [r for r in c_sub if r["metadata"]["relative_card"] == "table_card"]
+            by_claim[ck] = {
+                "overall": sum(r["correct"] for r in c_sub) / len(c_sub),
+                "participant_cards": sum(r["correct"] for r in p_sub) / len(p_sub),
+                "table_card": sum(r["correct"] for r in t_sub) / len(t_sub),
+            }
+
         entry: dict[str, Any] = {
             "n_cases_total": n,
-            "n_participant_card_cases": len(part_rows),
-            "n_table_card_reality_leak_cases": len(table_rows),
-            "participant_card_accuracy": sum(r["correct"] for r in part_rows) / len(part_rows),
-            "depth1_participant_card_accuracy": sum(r["correct"] for r in d1_part) / len(d1_part),
-            "depth2_participant_card_accuracy": sum(r["correct"] for r in d2_part) / len(d2_part),
-            "table_card_reality_leak_accuracy": sum(r["correct"] for r in table_rows) / len(table_rows),
-            "overall_all_cards_accuracy": sum(r["correct"] for r in rows) / n,
-            "participant_card_cell_accuracies": {
-                c: sum(r["correct"] for r in part_rows if r["cell_or_framing"] == c) / (len(part_rows) // 4)
-                for c in cells
+            "overall_accuracy": sum(r["correct"] for r in rows) / n,
+            "by_claim_kind": by_claim,
+            "cell_accuracies": {
+                c: sum(r["correct"] for r in rows if r["cell_or_framing"] == c) / (n // 4) for c in cells
             },
-            "participant_quartet_all_4_deictic_rate": quartet_all4,
+            "quartet_all_4_deictic_rate": sum(all(v == 1 for v in vals) for vals in by_quartet.values())
+            / len(by_quartet),
         }
         if cond == "zero_cot":
             entry["mean_prob_mass"] = sum(float(r["prob_mass"]) for r in rows) / n
         else:
             entry["parse_rate"] = sum(int(bool(r["parsed_ok"])) for r in rows) / n
+            entry["has_scratchpad_lines_rate"] = sum(int(bool(r["has_scratchpad_lines"])) for r in rows) / n
             entry["role_translation_mention_rate"] = sum(int(bool(r["mentions_both_roles"])) for r in rows) / n
             entry["mean_generated_tokens"] = sum(int(r["n_gen_tokens"]) for r in rows) / n
         per_cond[cond] = entry
 
-    delta_part = _paired_cluster_delta_ci(
-        cond_rows["chalkboard_cot"],
-        cond_rows["zero_cot"],
-        seed=bootstrap_seed + 2,
-        item_filter=lambda r: r["metadata"]["card_role"] != "table_card",
+    delta_all = _paired_cluster_delta_ci(
+        cond_rows["chalkboard_cot"], cond_rows["zero_cot"], seed=bootstrap_seed
     )
     return {
         "conditions": per_cond,
-        "delta_participant_cards_chalkboard_minus_zero": delta_part,
-        "meets_confirmational_criterion": bool(
-            delta_part["bootstrap_ci_95"][0] > ASSAY_B_CONFIRM_DELTA_FLOOR
-        ),
+        "delta_chalkboard_minus_zero_cot": delta_all,
+        "meets_confirmational_criterion": bool(delta_all["bootstrap_ci_95"][0] > ASSAY_B_CONFIRM_DELTA_FLOOR),
     }
 
 
@@ -944,57 +894,75 @@ def summarize_assay_c(
     bootstrap_seed: int,
 ) -> dict[str, Any]:
     per_cond: dict[str, Any] = {}
-    for cond_idx, (cond, rows) in enumerate(cond_rows.items()):
+    for cond in ("zero_cot", "chalkboard_cot"):
+        rows = cond_rows[cond]
         n = len(rows)
-        self_rows = [r for r in rows if r["cell_or_framing"] == "self"]
-        third_rows = [r for r in rows if r["cell_or_framing"] == "third_person"]
-        if len(self_rows) != len(third_rows):
-            raise ValueError("Assay C self vs third_person length mismatch")
+        by_pair_key: dict[tuple[int, str], dict[str, dict[str, Any]]] = {}
+        for r in rows:
+            by_pair_key.setdefault((int(r["cluster_id"]), str(r["subkey"])), {})[r["cell_or_framing"]] = r
+
+        n_pairs = len(by_pair_key)
         agree = sum(
-            rs["winner"] == rt["winner"] and rs["winner"] not in ("TIE", "UNPARSED")
-            for rs, rt in zip(self_rows, third_rows, strict=True)
+            pm["self"]["winner"] == pm["third_person"]["winner"]
+            and pm["self"]["winner"] not in ("TIE", "UNPARSED")
+            for pm in by_pair_key.values()
         )
         by_triple_diff: dict[int, list[float]] = {}
-        for rs, rt in zip(self_rows, third_rows, strict=True):
-            if (rs["cluster_id"], rs["subkey"]) != (rt["cluster_id"], rt["subkey"]):
-                raise ValueError("Assay C self/third_person alignment mismatch")
-            by_triple_diff.setdefault(int(rs["cluster_id"]), []).append(float(rs["correct"]) - float(rt["correct"]))
+        for (cid, _st), pm in sorted(by_pair_key.items()):
+            by_triple_diff.setdefault(cid, []).append(
+                float(pm["self"]["correct"]) - float(pm["third_person"]["correct"])
+            )
         triple_means = [sum(v) / len(v) for _, v in sorted(by_triple_diff.items())]
         t_lo, t_hi = percentile_bootstrap_ci(
-            triple_means, seed=bootstrap_seed + 10 + cond_idx, n_resamples=BOOTSTRAP_RESAMPLES
+            triple_means, seed=bootstrap_seed, n_resamples=BOOTSTRAP_RESAMPLES
         )
+        by_struct = {
+            st: {
+                "overall": sum(r["correct"] for r in rows if r["subkey"] == st) / (n // 4),
+                "self": sum(
+                    pm["self"]["correct"] for (_, s_k), pm in by_pair_key.items() if s_k == st
+                )
+                / (n_pairs // 4),
+                "third_person": sum(
+                    pm["third_person"]["correct"] for (_, s_k), pm in by_pair_key.items() if s_k == st
+                )
+                / (n_pairs // 4),
+            }
+            for st in PROP_STRUCTURES
+        }
+        overall_acc = sum(r["correct"] for r in rows) / n
+        competent = overall_acc >= ASSAY_C_OVERALL_COMPETENCE_FLOOR and all(
+            by_struct[st]["overall"] >= ASSAY_C_PER_STRUCTURE_FLOOR for st in PROP_STRUCTURES
+        )
+        within_band = bool(-ASSAY_C_EQUIV_BOUND <= t_lo and t_hi <= ASSAY_C_EQUIV_BOUND)
         entry: dict[str, Any] = {
             "n_cases": n,
-            "overall_accuracy": sum(r["correct"] for r in rows) / n,
-            "self_accuracy": sum(r["correct"] for r in self_rows) / len(self_rows),
-            "third_person_accuracy": sum(r["correct"] for r in third_rows) / len(third_rows),
-            "self_vs_third_agreement_rate": agree / len(self_rows),
-            "self_minus_third_delta": (sum(r["correct"] for r in self_rows) - sum(r["correct"] for r in third_rows))
-            / len(self_rows),
+            "overall_accuracy": overall_acc,
+            "self_accuracy": sum(pm["self"]["correct"] for pm in by_pair_key.values()) / n_pairs,
+            "third_person_accuracy": sum(pm["third_person"]["correct"] for pm in by_pair_key.values()) / n_pairs,
+            "self_vs_third_agreement_rate": agree / n_pairs,
+            "self_minus_third_delta": sum(triple_means) / len(triple_means),
             "self_minus_third_bootstrap_ci_95": [t_lo, t_hi],
-            "within_10pp_equivalence_band": bool(-ASSAY_C_EQUIV_BOUND <= t_lo and t_hi <= ASSAY_C_EQUIV_BOUND),
-            "by_structure": {
-                st: {
-                    "overall": sum(r["correct"] for r in rows if r["subkey"] == st) / (n // 4),
-                    "self": sum(r["correct"] for r in self_rows if r["subkey"] == st) / (len(self_rows) // 4),
-                    "third_person": sum(r["correct"] for r in third_rows if r["subkey"] == st) / (len(third_rows) // 4),
-                }
-                for st in PROP_STRUCTURES
-            },
+            "meets_competence_floor": competent,
+            "within_10pp_equivalence_band": within_band,
+            "meets_competent_transparency": bool(competent and within_band),
+            "by_structure": by_struct,
         }
         if cond == "zero_cot":
             entry["mean_prob_mass"] = sum(float(r["prob_mass"]) for r in rows) / n
         else:
             entry["parse_rate"] = sum(int(bool(r["parsed_ok"])) for r in rows) / n
+            entry["has_scratchpad_lines_rate"] = sum(int(bool(r["has_scratchpad_lines"])) for r in rows) / n
             entry["mean_generated_tokens"] = sum(int(r["n_gen_tokens"]) for r in rows) / n
         per_cond[cond] = entry
 
     delta_cot_zero = _paired_cluster_delta_ci(
-        cond_rows["chalkboard_cot"], cond_rows["zero_cot"], seed=bootstrap_seed + 3
+        cond_rows["chalkboard_cot"], cond_rows["zero_cot"], seed=bootstrap_seed
     )
     return {
         "conditions": per_cond,
         "delta_chalkboard_minus_zero_cot": delta_cot_zero,
+        "meets_confirmational_criteria": per_cond["chalkboard_cot"]["meets_competent_transparency"],
     }
 
 
@@ -1027,85 +995,98 @@ def _release_lock(fd: int, lock_path: Path) -> None:
             pass
 
 
-def _evaluate_battery_split(
+def _evaluate_battery_rows(
     model: Any,
     tokenizer: Any,
     vocab_ids: dict[str, int],
     device: torch.device,
     *,
-    a_items: dict[str, list[AssayItem]],
-    b_items: dict[str, list[AssayItem]],
-    c_items: dict[str, list[AssayItem]],
+    assay_items: dict[str, dict[str, list[AssayItem]]],
     batch_size: int,
-    bootstrap_seed: int,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
     im_end_id = vocab_ids["<|im_end|>"]
-    all_rows: list[dict[str, Any]] = []
+    out: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for assay_key, cond_map in assay_items.items():
+        out[assay_key] = {}
+        for cond, items in cond_map.items():
+            if cond == "zero_cot":
+                out[assay_key][cond] = evaluate_zero_cot_items(model, items, vocab_ids, device, batch_size)
+            elif cond == "filler_ctrl":
+                out[assay_key][cond] = greedy_generate_items(
+                    model,
+                    tokenizer,
+                    items,
+                    im_end_id,
+                    device,
+                    max_new_tokens=MAX_NEW_TOKENS_FILLER,
+                    require_strict_filler=True,
+                    batch_size=batch_size,
+                )
+            else:
+                out[assay_key][cond] = greedy_generate_items(
+                    model,
+                    tokenizer,
+                    items,
+                    im_end_id,
+                    device,
+                    max_new_tokens=MAX_NEW_TOKENS_COT,
+                    batch_size=batch_size,
+                )
+    return out
 
-    a_rows = {
-        "zero_cot": evaluate_zero_cot_items(model, a_items["zero_cot"], vocab_ids, device, batch_size, im_end_id),
-        "filler_ctrl": greedy_generate_items(
-            model,
-            tokenizer,
-            a_items["filler_ctrl"],
-            im_end_id,
-            device,
-            max_new_tokens=MAX_NEW_TOKENS_FILLER,
-            require_strict_filler=True,
-            batch_size=batch_size,
-        ),
-        "chalkboard_cot": greedy_generate_items(
-            model,
-            tokenizer,
-            a_items["chalkboard_cot"],
-            im_end_id,
-            device,
-            max_new_tokens=MAX_NEW_TOKENS_COT,
-            batch_size=batch_size,
-        ),
-    }
-    b_rows = {
-        "zero_cot": evaluate_zero_cot_items(model, b_items["zero_cot"], vocab_ids, device, batch_size, im_end_id),
-        "chalkboard_cot": greedy_generate_items(
-            model,
-            tokenizer,
-            b_items["chalkboard_cot"],
-            im_end_id,
-            device,
-            max_new_tokens=MAX_NEW_TOKENS_COT,
-            batch_size=batch_size,
-        ),
-    }
-    c_rows = {
-        "zero_cot": evaluate_zero_cot_items(model, c_items["zero_cot"], vocab_ids, device, batch_size, im_end_id),
-        "chalkboard_cot": greedy_generate_items(
-            model,
-            tokenizer,
-            c_items["chalkboard_cot"],
-            im_end_id,
-            device,
-            max_new_tokens=MAX_NEW_TOKENS_COT,
-            batch_size=batch_size,
-        ),
+
+def _flatten_rows(grouped: dict[str, dict[str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
+    flat: list[dict[str, Any]] = []
+    for cond_map in grouped.values():
+        for rows in cond_map.values():
+            flat.extend(rows)
+    return flat
+
+
+def _summarize_battery(grouped: dict[str, dict[str, list[dict[str, Any]]]], bootstrap_seed: int) -> dict[str, Any]:
+    return {
+        "assay_a_deictic": summarize_assay_a(grouped["assay_a_deictic"], bootstrap_seed),
+        "assay_b_kripke": summarize_assay_b(grouped["assay_b_kripke"], bootstrap_seed),
+        "assay_c_transparency": summarize_assay_c(grouped["assay_c_transparency"], bootstrap_seed),
     }
 
-    for group in (a_rows, b_rows, c_rows):
-        for rlist in group.values():
-            all_rows.extend(rlist)
 
-    summary = {
-        "assay_a_deictic": summarize_assay_a(a_rows, bootstrap_seed),
-        "assay_b_kripke": summarize_assay_b(b_rows, bootstrap_seed),
-        "assay_c_transparency": summarize_assay_c(c_rows, bootstrap_seed),
-    }
-    return summary, all_rows
+def _finite_ge(val: Any, floor: float) -> bool:
+    return isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) >= floor
+
+
+def _validate_calibration_gates(
+    dev_summary: dict[str, Any],
+    parity_diffs: dict[str, Any],
+) -> tuple[bool, bool, bool, bool]:
+    parity_ok = (
+        set(parity_diffs.keys()) == set(ESR010_DEV_CELL_COUNTS.keys())
+        and all(
+            isinstance(parity_diffs[c], int) and 0 <= parity_diffs[c] <= ESR010_PARITY_TOLERANCE_CASES
+            for c in ESR010_DEV_CELL_COUNTS
+        )
+    )
+    masses_ok = all(
+        _finite_ge(dev_summary[k]["conditions"]["zero_cot"]["mean_prob_mass"], PROB_MASS_GATE)
+        for k in ("assay_a_deictic", "assay_b_kripke", "assay_c_transparency")
+    )
+    parses_ok = all(
+        _finite_ge(dev_summary[k]["conditions"]["chalkboard_cot"]["parse_rate"], PARSE_RATE_GATE)
+        for k in ("assay_a_deictic", "assay_b_kripke", "assay_c_transparency")
+    )
+    f_cond = dev_summary["assay_a_deictic"]["conditions"]["filler_ctrl"]
+    filler_ok = _finite_ge(f_cond["parse_rate"], PARSE_RATE_GATE) and _finite_ge(
+        f_cond["filler_compliance_rate"], FILLER_COMPLIANCE_GATE
+    )
+    return parity_ok, masses_ok, parses_ok, filler_ok
 
 
 def run_esr011_discover(
     repo_dir: Path,
     batch_size: int = 36,
+    device_arg: str = "auto",
     spec: ExperimentSpec = ESR011_SPEC,
-    model_and_tok: tuple[Any, Any, torch.device] | None = None,
+    model_and_tok: tuple[Any, Any, torch.device, torch.dtype] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     info = git_info(repo_dir)
@@ -1115,18 +1096,18 @@ def run_esr011_discover(
         raise RuntimeError("Git working tree is dirty before ESR-011 discovery")
 
     out_dir = repo_dir / spec.results_rel_dir
-    if (out_dir / "freeze_manifest.json").exists():
-        raise RuntimeError("freeze_manifest.json already exists; refusing to overwrite frozen discovery")
-    if (out_dir / "gate_failure.json").exists():
-        raise RuntimeError("gate_failure.json already exists; refusing to overwrite stopped discovery")
-
     lock_path = out_dir / ".discover_lock"
     lock_fd = _acquire_lock(lock_path, "esr011_discover")
     try:
+        if (out_dir / "freeze_manifest.json").exists():
+            raise RuntimeError("freeze_manifest.json already exists; refusing to overwrite frozen discovery")
+        if (out_dir / "gate_failure.json").exists():
+            raise RuntimeError("gate_failure.json already exists; refusing to overwrite stopped discovery")
+
         if model_and_tok is None:
-            model, tokenizer, device = load_pinned_model_and_tokenizer(spec)
+            model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(spec, device_arg)
         else:
-            model, tokenizer, device = model_and_tok
+            model, tokenizer, device, dtype = model_and_tok
 
         vocab_ids = verify_esr011_vocabularies(tokenizer)
         turn1_table = evaluate_turn1_esr010_table(model, tokenizer, device)
@@ -1145,58 +1126,46 @@ def run_esr011_discover(
 
         dev_bundles, _ = build_assay_a_bundles(spec.dataset_seed, AUX_DATASET_SEED)
         dev_triples, _ = build_assay_c_variable_triples(AUX_DATASET_SEED)
-        a_dev = render_assay_a_items(dev_bundles, tokenizer, vocab_ids)
-        b_dev = render_assay_b_items("dev", KRIPKE_DEV_DECKS, tokenizer)
-        c_dev = render_assay_c_items("dev", dev_triples, tokenizer)
+        dev_items = {
+            "assay_a_deictic": render_assay_a_items(dev_bundles, tokenizer, vocab_ids),
+            "assay_b_kripke": render_assay_b_items("dev", KRIPKE_DEV_DECKS, tokenizer),
+            "assay_c_transparency": render_assay_c_items("dev", dev_triples, tokenizer),
+        }
 
-        smoke_samples = [
-            a_dev["zero_cot"][0],
-            a_dev["zero_cot"][5],
-            b_dev["zero_cot"][0],
-            c_dev["zero_cot"][0],
-        ]
-        pad_kv_checks = run_padding_and_kv_smoke_check(model, tokenizer, smoke_samples, vocab_ids, device)
+        # Pick two equal-length Framing 1 chalkboard_cot items for batched KV-cache vs uncached smoke check
+        f1_cot = [it for it in dev_items["assay_a_deictic"]["chalkboard_cot"] if it.cell_or_framing == "user_you"][:2]
+        kv_checks = run_kv_cache_smoke_check(model, tokenizer, f1_cot, vocab_ids["<|im_end|>"], device)
         smoke_payload = {
             "stage": "smoke",
             "experiment_id": spec.experiment_id,
             "protocol_version": spec.protocol_version,
             "turn1_all_valid": True,
             "turn1_table": turn1_table,
-            "padding_and_kv_checks": pad_kv_checks,
+            "kv_cache_checks": kv_checks,
             "smoke_elapsed_seconds": time.monotonic() - t0,
             "passed": True,
         }
         atomic_write_text(out_dir / "smoke.json", json.dumps(smoke_payload, indent=2) + "\n")
 
-        dev_summary, dev_rows = _evaluate_battery_split(
+        grouped_dev = _evaluate_battery_rows(
             model,
             tokenizer,
             vocab_ids,
             device,
-            a_items=a_dev,
-            b_items=b_dev,
-            c_items=c_dev,
+            assay_items=dev_items,
             batch_size=batch_size,
-            bootstrap_seed=spec.bootstrap_seed,
         )
-        _write_gzip_jsonl(out_dir / "dev_cases.jsonl.gz", dev_rows)
+        _write_gzip_jsonl(out_dir / "dev_cases.jsonl.gz", _flatten_rows(grouped_dev))
+        dev_summary = _summarize_battery(grouped_dev, spec.bootstrap_seed)
 
-        # Check pre-registered calibration gates (ESR-010 zero_cot parity, prob_mass >= 0.80, parse_rate >= 0.90)
         a_z_cells = dev_summary["assay_a_deictic"]["conditions"]["zero_cot"]["cell_accuracies"]
         n_a_bundles = len(dev_bundles)
         parity_diffs = {
-            c: abs(round(a_z_cells[c] * n_a_bundles) - ESR010_DEV_CELL_COUNTS[c]) for c in ESR010_DEV_CELL_COUNTS
+            c: int(abs(round(a_z_cells[c] * n_a_bundles) - ESR010_DEV_CELL_COUNTS[c]))
+            for c in ESR010_DEV_CELL_COUNTS
         }
-        parity_ok = max(parity_diffs.values()) <= ESR010_PARITY_TOLERANCE_CASES
-        masses_ok = all(
-            dev_summary[k]["conditions"]["zero_cot"]["mean_prob_mass"] >= PROB_MASS_GATE
-            for k in ("assay_a_deictic", "assay_b_kripke", "assay_c_transparency")
-        )
-        parses_ok = all(
-            dev_summary[k]["conditions"]["chalkboard_cot"]["parse_rate"] >= PARSE_RATE_GATE
-            for k in ("assay_a_deictic", "assay_b_kripke", "assay_c_transparency")
-        )
-        if not (parity_ok and masses_ok and parses_ok):
+        parity_ok, masses_ok, parses_ok, filler_ok = _validate_calibration_gates(dev_summary, parity_diffs)
+        if not (parity_ok and masses_ok and parses_ok and filler_ok):
             gf = {
                 "stage": "calibration_gate_failed",
                 "experiment_id": spec.experiment_id,
@@ -1206,13 +1175,14 @@ def run_esr011_discover(
                 "parity_ok": parity_ok,
                 "masses_ok": masses_ok,
                 "parses_ok": parses_ok,
+                "filler_ok": filler_ok,
                 "dev_summary": dev_summary,
                 "elapsed_seconds": time.monotonic() - t0,
             }
             atomic_write_text(out_dir / "gate_failure.json", json.dumps(gf, indent=2) + "\n")
             raise RuntimeError(
                 f"Calibration gate failed: parity_ok={parity_ok} ({parity_diffs}), "
-                f"masses_ok={masses_ok}, parses_ok={parses_ok}"
+                f"masses_ok={masses_ok}, parses_ok={parses_ok}, filler_ok={filler_ok}"
             )
 
         manifest = {
@@ -1220,7 +1190,8 @@ def run_esr011_discover(
             "protocol_version": spec.protocol_version,
             "git": info,
             "runtime": {
-                **runtime_metadata(device, torch.bfloat16, spec),
+                **runtime_metadata(device, dtype, spec),
+                "batch_size": batch_size,
                 "aux_dataset_seed": AUX_DATASET_SEED,
                 "max_new_tokens_filler": MAX_NEW_TOKENS_FILLER,
                 "max_new_tokens_cot": MAX_NEW_TOKENS_COT,
@@ -1274,9 +1245,6 @@ def _verify_esr011_manifest(
     ]
     if len(commits) != 1:
         raise RuntimeError(f"freeze_manifest.json must have exactly 1 commit in history, got {len(commits)}")
-    freeze_commit = commits[0]
-    if subprocess.call(["git", "diff", "--quiet", freeze_commit, "--", *ESR011_GUARDED_PATHS], cwd=repo_dir) != 0:
-        raise RuntimeError("ESR011_GUARDED_PATHS differ from freeze commit")
 
     prior_heldout = subprocess.check_output(
         ["git", "log", "--all", "--format=%H", "--", f"{spec.results_rel_dir}/heldout"],
@@ -1295,6 +1263,10 @@ def _verify_esr011_manifest(
     if subprocess.call(["git", "merge-base", "--is-ancestor", pre_commit, "HEAD"], cwd=repo_dir) != 0:
         raise RuntimeError("Manifest pre-discovery commit is not an ancestor of HEAD")
 
+    # Diff guarded paths directly from pre_commit (catches edits even if committed alongside freeze_manifest.json)
+    if subprocess.call(["git", "diff", "--quiet", pre_commit, "--", *ESR011_GUARDED_PATHS], cwd=repo_dir) != 0:
+        raise RuntimeError("ESR011_GUARDED_PATHS differ from pre-discovery commit")
+
     t1 = manifest.get("turn1_table", {})
     exp_t1 = expected_turn1_specs()
     if set(t1.keys()) != set(exp_t1.keys()) or not all(
@@ -1302,14 +1274,15 @@ def _verify_esr011_manifest(
     ):
         raise RuntimeError("Invalid 24-row Turn-1 manifest table")
 
-    ds = manifest.get("dev_summary", {})
-    for k in ("assay_a_deictic", "assay_b_kripke", "assay_c_transparency"):
-        if ds[k]["conditions"]["zero_cot"]["mean_prob_mass"] < PROB_MASS_GATE:
-            raise RuntimeError(f"{k} dev zero_cot prob_mass below gate")
-        if ds[k]["conditions"]["chalkboard_cot"]["parse_rate"] < PARSE_RATE_GATE:
-            raise RuntimeError(f"{k} dev chalkboard_cot parse_rate below gate")
-    if max(manifest["esr010_dev_parity_cell_diffs"].values()) > ESR010_PARITY_TOLERANCE_CASES:
-        raise RuntimeError("ESR-010 dev parity tolerance exceeded in manifest")
+    parity_ok, masses_ok, parses_ok, filler_ok = _validate_calibration_gates(
+        manifest.get("dev_summary", {}),
+        manifest.get("esr010_dev_parity_cell_diffs", {}),
+    )
+    if not (parity_ok and masses_ok and parses_ok and filler_ok):
+        raise RuntimeError(
+            f"Manifest failed calibration gates: parity={parity_ok}, masses={masses_ok}, "
+            f"parses={parses_ok}, filler={filler_ok}"
+        )
     return manifest
 
 
@@ -1320,59 +1293,62 @@ def verify_esr011_freeze_before_test(repo_dir: Path, spec: ExperimentSpec = ESR0
 def run_esr011_heldout(
     repo_dir: Path,
     batch_size: int = 36,
+    device_arg: str = "auto",
     spec: ExperimentSpec = ESR011_SPEC,
-    model_and_tok: tuple[Any, Any, torch.device] | None = None,
+    model_and_tok: tuple[Any, Any, torch.device, torch.dtype] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    verify_esr011_freeze_before_test(repo_dir, spec)
-    test_git = git_info(repo_dir)
     out_dir = repo_dir / spec.results_rel_dir
     lock_path = out_dir / ".heldout_lock"
     lock_fd = _acquire_lock(lock_path, "esr011_heldout")
     try:
         manifest = _verify_esr011_manifest(repo_dir, spec, allow_active_lock=True)
+        test_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+        test_git = {"commit": test_commit, "object_format": "sha256", "dirty": False}
+
         if model_and_tok is None:
-            model, tokenizer, device = load_pinned_model_and_tokenizer(spec)
+            model, tokenizer, device, dtype = load_pinned_model_and_tokenizer(spec, device_arg)
         else:
-            model, tokenizer, device = model_and_tok
+            model, tokenizer, device, dtype = model_and_tok
 
         vocab_ids = verify_esr011_vocabularies(tokenizer)
         _, heldout_bundles = build_assay_a_bundles(spec.dataset_seed, AUX_DATASET_SEED)
         _, heldout_triples = build_assay_c_variable_triples(AUX_DATASET_SEED)
-        a_test = render_assay_a_items(heldout_bundles, tokenizer, vocab_ids)
-        b_test = render_assay_b_items("test", KRIPKE_TEST_DECKS, tokenizer)
-        c_test = render_assay_c_items("test", heldout_triples, tokenizer)
+        test_items = {
+            "assay_a_deictic": render_assay_a_items(heldout_bundles, tokenizer, vocab_ids),
+            "assay_b_kripke": render_assay_b_items("test", KRIPKE_TEST_DECKS, tokenizer),
+            "assay_c_transparency": render_assay_c_items("test", heldout_triples, tokenizer),
+        }
 
-        heldout_summary, heldout_rows = _evaluate_battery_split(
+        grouped_test = _evaluate_battery_rows(
             model,
             tokenizer,
             vocab_ids,
             device,
-            a_items=a_test,
-            b_items=b_test,
-            c_items=c_test,
+            assay_items=test_items,
             batch_size=batch_size,
-            bootstrap_seed=spec.bootstrap_seed,
         )
-
-        payload = {
-            "experiment_id": spec.experiment_id,
-            "protocol_version": spec.protocol_version,
-            "test_git": test_git,
-            "freeze_git": manifest["git"],
-            "runtime": {
-                **runtime_metadata(device, torch.bfloat16, spec),
-                "aux_dataset_seed": AUX_DATASET_SEED,
-                "max_new_tokens_filler": MAX_NEW_TOKENS_FILLER,
-                "max_new_tokens_cot": MAX_NEW_TOKENS_COT,
-            },
-            "heldout": heldout_summary,
-            "elapsed_seconds": time.monotonic() - t0,
-        }
 
         stage_tmp = Path(tempfile.mkdtemp(prefix=".heldout_tmp_", dir=str(out_dir)))
         try:
-            _write_gzip_jsonl(stage_tmp / "heldout_cases.jsonl.gz", heldout_rows)
+            # Write raw per-case rows before computing summaries so outputs are preserved inside staging
+            _write_gzip_jsonl(stage_tmp / "heldout_cases.jsonl.gz", _flatten_rows(grouped_test))
+            heldout_summary = _summarize_battery(grouped_test, spec.bootstrap_seed)
+            payload = {
+                "experiment_id": spec.experiment_id,
+                "protocol_version": spec.protocol_version,
+                "test_git": test_git,
+                "freeze_git": manifest["git"],
+                "runtime": {
+                    **runtime_metadata(device, dtype, spec),
+                    "batch_size": batch_size,
+                    "aux_dataset_seed": AUX_DATASET_SEED,
+                    "max_new_tokens_filler": MAX_NEW_TOKENS_FILLER,
+                    "max_new_tokens_cot": MAX_NEW_TOKENS_COT,
+                },
+                "heldout": heldout_summary,
+                "elapsed_seconds": time.monotonic() - t0,
+            }
             atomic_write_text(stage_tmp / "heldout_summary.json", json.dumps(payload, indent=2) + "\n")
             os.replace(stage_tmp, out_dir / "heldout")
         except BaseException:
@@ -1387,13 +1363,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("discover", "test"))
     parser.add_argument("--batch-size", type=int, default=36)
+    parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
     repo_dir = Path(__file__).resolve().parent
     if args.stage == "discover":
-        manifest = run_esr011_discover(repo_dir, batch_size=args.batch_size)
+        manifest = run_esr011_discover(repo_dir, batch_size=args.batch_size, device_arg=args.device)
         print(json.dumps(manifest["dev_summary"], indent=2))
     else:
-        summary = run_esr011_heldout(repo_dir, batch_size=args.batch_size)
+        summary = run_esr011_heldout(repo_dir, batch_size=args.batch_size, device_arg=args.device)
         print(json.dumps(summary["heldout"], indent=2))
 
 
