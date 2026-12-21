@@ -1,7 +1,8 @@
-"""Regression tests anchoring derived ESR-009 metadata to frozen esr009.py and testing verify_report.py."""
+"""Regression tests anchoring derived ESR-009 metadata and verifying verify_report.py tamper detection."""
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 import pytest
@@ -35,16 +36,44 @@ def test_derived_esr009_dev_bundles_matches_frozen_builder() -> None:
         }
 
 
-def test_verify_report_end_to_end_and_stale_table_detection() -> None:
+def test_verify_report_byte_exact_tables_duplicate_ids_and_decision_flag_tamper() -> None:
     repo = Path(__file__).resolve().parents[1]
-    tables = verify_report.verify_all(repo)
-    assert len(tables) == 8
+    # Table verification works both with and without git freeze checks
+    tables_no_git = verify_report.verify_all(repo, check_git_freezes=False)
+    tables = verify_report.verify_all(repo, check_git_freezes=True)
+    assert tables == tables_no_git and len(tables) == 8
 
     report_text = (repo / "REPORT.md").read_text(encoding="utf-8")
-    for table_name, table_md in tables.items():
-        mutated_table = table_md.replace("|", "| X", 1)
-        assert mutated_table != table_md
-        mutated = report_text.replace(table_md, mutated_table, 1)
-        assert mutated != report_text, f"Could not locate {table_name} in REPORT.md"
-        with pytest.raises(RuntimeError, match="does not match results/ data"):
-            verify_report.verify_report_markdown(mutated, tables)
+
+    # 1. Numerical tamper inside a canonical table must be caught
+    num_tamper = report_text.replace("268/288", "269/288", 1)
+    assert num_tamper != report_text
+    with pytest.raises(RuntimeError, match="does not match results/ data byte-for-byte"):
+        verify_report.verify_report_markdown(num_tamper, tables)
+
+    # 2. Boundary whitespace tamper inside markers must be caught (no .strip() slack)
+    ws_tamper = report_text.replace("\n<!-- END VERIFIED_TABLE_4_2 -->", " \n<!-- END VERIFIED_TABLE_4_2 -->", 1)
+    assert ws_tamper != report_text
+    with pytest.raises(RuntimeError, match="does not match results/ data byte-for-byte"):
+        verify_report.verify_report_markdown(ws_tamper, tables)
+
+    # 3. Duplicate item_id in _paired_cluster_delta must be rejected
+    dup_rows = [{"item_id": 0, "cluster_id": 0, "correct": 1}, {"item_id": 0, "cluster_id": 0, "correct": 1}]
+    with pytest.raises(RuntimeError, match="Duplicate item_id"):
+        verify_report._paired_cluster_delta(
+            dup_rows, dup_rows, 20261240, expected_clusters=1, expected_cluster_size=2
+        )
+
+    # 4. Flipped archived confirmational decision flag in summary JSON must be caught against derived threshold
+    hs11 = json.loads(
+        (repo / "results/esr011_qwen25_72b_chalkboard_epistemic/heldout/heldout_summary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    bad_summary = copy.deepcopy(hs11["heldout"])
+    bad_summary["assay_a_deictic"]["meets_confirmational_criteria"] = False
+    with pytest.raises(RuntimeError, match="Assay A derived confirmational flag does not match"):
+        verify_report._summarize_esr011_split(
+            repo / "results/esr011_qwen25_72b_chalkboard_epistemic/heldout/heldout_cases.jsonl.gz",
+            bad_summary,
+        )
