@@ -38,10 +38,13 @@ def test_derived_esr009_dev_bundles_matches_frozen_builder() -> None:
 def test_verify_report_end_to_end_and_stale_table_detection() -> None:
     repo = Path(__file__).resolve().parents[1]
     tables = verify_report.verify_all(repo)
-    assert len(tables) == 5
+    assert len(tables) == 8
 
     report_text = (repo / "REPORT.md").read_text(encoding="utf-8")
-    mutated = report_text.replace("188/288", "189/288", 1)
-    assert mutated != report_text
-    with pytest.raises(RuntimeError, match="does not match results/ data"):
-        verify_report.verify_report_markdown(mutated, tables)
+    for table_name, table_md in tables.items():
+        mutated_table = table_md.replace("|", "| X", 1)
+        assert mutated_table != table_md
+        mutated = report_text.replace(table_md, mutated_table, 1)
+        assert mutated != report_text, f"Could not locate {table_name} in REPORT.md"
+        with pytest.raises(RuntimeError, match="does not match results/ data"):
+            verify_report.verify_report_markdown(mutated, tables)

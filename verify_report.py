@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify REPORT.md tables/metrics and working-tree freeze integrity across ESR-001..010 directly from results/."""
+"""Verify REPORT.md tables/metrics and working-tree freeze integrity across ESR-001..011 directly from results/."""
 
 from __future__ import annotations
 
@@ -54,7 +54,27 @@ FROZEN_ESR001_010_RESULT_DIRS = (
     "results/esr009_qwen25_72b_sym_deictic",
     "results/esr010_qwen25_72b_decollided_deictic",
 )
+
+ESR011_PRE_COMMIT = "389393fe57369ca9538506d4f622cc62a7dfa22a97a9e09a6b75680a676e4fb2"
+ESR011_FREEZE_COMMIT = "3345d45f437668eb540fea75cb30874cf11783f2c18c7fbf4601c01737ddfb2e"
+ESR011_RESULTS_COMMIT = "63164054ab61f087fcb6bb6d4bbca7204fcc6390ee7713dd6719b3c6df0d6ae4"
+ESR011_GUARDED_PATHS = (
+    "ESR011_SPEC.md",
+    "esr011.py",
+    "tests/test_esr011.py",
+)
+ESR011_RESULT_DIR = "results/esr011_qwen25_72b_chalkboard_epistemic"
+ALL_FROZEN_RESULT_DIRS = (*FROZEN_ESR001_010_RESULT_DIRS, ESR011_RESULT_DIR)
+
 CELLS_4 = ("user_you", "user_I", "asst_I", "asst_you")
+KRIPKE_CLAIMS_3 = ("depth1_excl", "depth1_other_ignorance", "depth2_nested")
+KRIPKE_CARDS_3 = ("knower_card", "other_card", "table_card")
+PROP_STRUCTS_4 = (
+    "stage1_missing_link",
+    "stage2_inclusive_or_trap",
+    "stage2_xor_false",
+    "stage2_xor_true",
+)
 
 
 def _check(cond: bool, msg: str) -> None:
@@ -207,13 +227,251 @@ def _verify_smoke_json(smoke: dict, iso_key: str, extra_keys: tuple[str, ...] = 
     return mass
 
 
+def _paired_cluster_delta(
+    rows_hi: list[dict], rows_lo: list[dict], seed: int, lo_key: str = "correct"
+) -> tuple[float, tuple[float, float]]:
+    by_id_lo = {int(r["item_id"]): r for r in rows_lo}
+    by_cluster: dict[int, list[float]] = {}
+    diffs: list[float] = []
+    for r_hi in rows_hi:
+        iid = int(r_hi["item_id"])
+        r_lo = by_id_lo[iid]
+        _check(int(r_hi["cluster_id"]) == int(r_lo["cluster_id"]), f"ESR-011 cluster mismatch on {iid}")
+        d = float(r_hi["correct"]) - float(r_lo[lo_key])
+        by_cluster.setdefault(int(r_hi["cluster_id"]), []).append(d)
+        diffs.append(d)
+    c_means = [sum(v) / len(v) for _, v in sorted(by_cluster.items())]
+    return sum(diffs) / len(diffs), _percentile_bootstrap_ci(c_means, seed=seed)
+
+
+def _summarize_esr011_split(gz_path: Path, expected_summary: dict, seed: int = 20261240) -> dict:
+    with gzip.open(gz_path, "rt", encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f]
+
+    # --- Assay A ---
+    a_out: dict[str, dict] = {}
+    a_rows_by_cond = {
+        cond: [r for r in rows if r["assay"] == "assay_a_deictic" and r["condition"] == cond]
+        for cond in ("zero_cot", "filler_ctrl", "chalkboard_cot")
+    }
+    for cond, sub in a_rows_by_cond.items():
+        _check(len(sub) == 288, f"Assay A {cond} expected 288 rows, got {len(sub)}")
+        by_b: dict[int, dict[str, dict]] = {}
+        by_p: dict[int, set[int]] = {}
+        for r in sub:
+            bid = int(r["metadata"]["bundle_id"])
+            pid = int(r["metadata"]["pair_id"])
+            by_b.setdefault(bid, {})[r["cell_or_framing"]] = r
+            by_p.setdefault(pid, set()).add(bid)
+        _check(len(by_b) == 72 and len(by_p) == 36, "Assay A bundle/pair counts")
+        b_ok = {bid: all(cm[c]["correct"] == 1 for c in CELLS_4) for bid, cm in by_b.items()}
+        uf_ok = sum(b_ok[bid] for bid, cm in by_b.items() if cm["user_you"]["metadata"]["user_selects_first"])
+        af_ok = sum(b_ok[bid] for bid, cm in by_b.items() if not cm["user_you"]["metadata"]["user_selects_first"])
+        pair8 = sum(all(b_ok[bid] for bid in bids) for bids in by_p.values())
+        cells_ok = [sum(cm[c]["correct"] for cm in by_b.values()) for c in CELLS_4]
+        oth_ok = [sum(cm[c]["winner"] == cm[c]["metadata"]["expected_flipped"] for cm in by_b.values()) for c in CELLS_4]
+        un_ok = [sum(cm[c]["winner"] == cm[c]["metadata"]["unused"] for cm in by_b.values()) for c in CELLS_4]
+        non_opt = sum(r["winner"] in ("TIE", "UNPARSED", "NONCOMPLIANT_FILLER") for r in sub)
+        f2_same = sum(
+            cm["asst_I"]["winner"] == cm["asst_you"]["winner"]
+            and cm["asst_I"]["winner"] not in ("TIE", "UNPARSED", "NONCOMPLIANT_FILLER")
+            for cm in by_b.values()
+        )
+        exp_c = expected_summary["assay_a_deictic"]["conditions"][cond]
+        _check(
+            math.isclose(sum(cells_ok) / 288, exp_c["overall_accuracy"], rel_tol=0, abs_tol=1e-12)
+            and all(math.isclose(cells_ok[i] / 72, exp_c["cell_accuracies"][c], rel_tol=0, abs_tol=1e-12) for i, c in enumerate(CELLS_4))
+            and math.isclose(sum(b_ok.values()) / 72, exp_c["bundle_all_4_clean_rate"], rel_tol=0, abs_tol=1e-12)
+            and math.isclose(pair8 / 36, exp_c["pair_all_8_clean_rate"], rel_tol=0, abs_tol=1e-12)
+            and math.isclose(f2_same / 72, exp_c["framing2_identical_valid_winner_rate"], rel_tol=0, abs_tol=1e-12),
+            f"Assay A {cond} summary cross-check failed",
+        )
+        info = {
+            "ok": sum(cells_ok),
+            "cells": cells_ok,
+            "oth": sum(oth_ok),
+            "un": sum(un_ok),
+            "non_opt": non_opt,
+            "all4": sum(b_ok.values()),
+            "uf_all4": uf_ok,
+            "af_all4": af_ok,
+            "pair8": pair8,
+            "f2_same": f2_same,
+        }
+        if cond == "zero_cot":
+            info["mass"] = sum(float(r["prob_mass"]) for r in sub) / 288
+            _check(math.isclose(info["mass"], exp_c["mean_prob_mass"], rel_tol=0, abs_tol=1e-12), "Assay A mass")
+        else:
+            info["parsed"] = sum(int(bool(r["parsed_ok"])) for r in sub)
+            info["filler_ok"] = sum(int(bool(r["filler_compliant"])) for r in sub)
+            info["mean_toks"] = sum(int(r["n_gen_tokens"]) for r in sub) / 288
+            _check(
+                math.isclose(info["parsed"] / 288, exp_c["parse_rate"], rel_tol=0, abs_tol=1e-12)
+                and math.isclose(info["filler_ok"] / 288, exp_c["filler_compliance_rate"], rel_tol=0, abs_tol=1e-12)
+                and math.isclose(info["mean_toks"], exp_c["mean_generated_tokens"], rel_tol=0, abs_tol=1e-12),
+                f"Assay A {cond} gen stats mismatch",
+            )
+        a_out[cond] = info
+
+    da_zero = _paired_cluster_delta(a_rows_by_cond["chalkboard_cot"], a_rows_by_cond["zero_cot"], seed)
+    da_fill_s = _paired_cluster_delta(a_rows_by_cond["chalkboard_cot"], a_rows_by_cond["filler_ctrl"], seed)
+    da_fill_r = _paired_cluster_delta(a_rows_by_cond["chalkboard_cot"], a_rows_by_cond["filler_ctrl"], seed, "raw_correct")
+    for got, key in (
+        (da_zero, "delta_chalkboard_minus_zero_cot"),
+        (da_fill_s, "delta_chalkboard_minus_filler_strict"),
+        (da_fill_r, "delta_chalkboard_minus_filler_raw"),
+    ):
+        es = expected_summary["assay_a_deictic"][key]
+        _check(
+            math.isclose(got[0], es["mean_delta"], rel_tol=0, abs_tol=1e-12)
+            and all(math.isclose(a, b, rel_tol=0, abs_tol=1e-12) for a, b in zip(got[1], es["bootstrap_ci_95"])),
+            f"Assay A {key} CI mismatch",
+        )
+
+    # --- Assay B ---
+    b_out: dict[str, dict] = {}
+    b_rows_by_cond = {
+        cond: [r for r in rows if r["assay"] == "assay_b_kripke" and r["condition"] == cond]
+        for cond in ("zero_cot", "chalkboard_cot")
+    }
+    for cond, sub in b_rows_by_cond.items():
+        n = len(sub)
+        n_q = n // 4
+        by_q: dict[str, list[int]] = {}
+        for r in sub:
+            by_q.setdefault(str(r["metadata"]["quartet_id"]), []).append(int(r["correct"]))
+        _check(len(by_q) == n_q, "Assay B quartet count")
+        grid: dict[str, dict[str, int]] = {}
+        for ck in KRIPKE_CLAIMS_3:
+            c_sub = [r for r in sub if r["metadata"]["claim_kind"] == ck]
+            grid[ck] = {
+                "overall": sum(r["correct"] for r in c_sub),
+                **{
+                    rc: sum(r["correct"] for r in c_sub if r["metadata"]["relative_card"] == rc)
+                    for rc in KRIPKE_CARDS_3
+                },
+            }
+        cells_ok = [sum(r["correct"] for r in sub if r["cell_or_framing"] == c) for c in CELLS_4]
+        q_ok = sum(all(v == 1 for v in vals) for vals in by_q.values())
+        exp_c = expected_summary["assay_b_kripke"]["conditions"][cond]
+        _check(
+            math.isclose(sum(cells_ok) / n, exp_c["overall_accuracy"], rel_tol=0, abs_tol=1e-12)
+            and math.isclose(q_ok / n_q, exp_c["quartet_all_4_deictic_rate"], rel_tol=0, abs_tol=1e-12)
+            and all(
+                math.isclose(grid[ck]["overall"] / (n // 3), exp_c["by_claim_kind"][ck]["overall"], rel_tol=0, abs_tol=1e-12)
+                and math.isclose(grid[ck]["table_card"] / (n // 9), exp_c["by_claim_kind"][ck]["table_card"], rel_tol=0, abs_tol=1e-12)
+                for ck in KRIPKE_CLAIMS_3
+            ),
+            f"Assay B {cond} summary cross-check failed",
+        )
+        info = {"n": n, "ok": sum(cells_ok), "grid": grid, "cells": cells_ok, "q_ok": q_ok, "n_q": n_q}
+        if cond == "zero_cot":
+            info["mass"] = sum(float(r["prob_mass"]) for r in sub) / n
+        else:
+            info["parsed"] = sum(int(bool(r["parsed_ok"])) for r in sub)
+            info["roles"] = sum(int(bool(r["mentions_both_roles"])) for r in sub)
+            info["mean_toks"] = sum(int(r["n_gen_tokens"]) for r in sub) / n
+        b_out[cond] = info
+
+    db_zero = _paired_cluster_delta(b_rows_by_cond["chalkboard_cot"], b_rows_by_cond["zero_cot"], seed)
+    es_b = expected_summary["assay_b_kripke"]["delta_chalkboard_minus_zero_cot"]
+    _check(
+        math.isclose(db_zero[0], es_b["mean_delta"], rel_tol=0, abs_tol=1e-12)
+        and all(math.isclose(a, b, rel_tol=0, abs_tol=1e-12) for a, b in zip(db_zero[1], es_b["bootstrap_ci_95"])),
+        "Assay B delta CI mismatch",
+    )
+
+    # --- Assay C ---
+    c_out: dict[str, dict] = {}
+    c_rows_by_cond = {
+        cond: [r for r in rows if r["assay"] == "assay_c_transparency" and r["condition"] == cond]
+        for cond in ("zero_cot", "chalkboard_cot")
+    }
+    for cond, sub in c_rows_by_cond.items():
+        n = len(sub)
+        n_half = n // 2
+        n_tr = n // 8
+        by_pk: dict[tuple[int, str], dict[str, dict]] = {}
+        for r in sub:
+            by_pk.setdefault((int(r["cluster_id"]), str(r["subkey"])), {})[r["cell_or_framing"]] = r
+        _check(len(by_pk) == n_half, "Assay C pair count")
+        agree = sum(
+            pm["self"]["winner"] == pm["third_person"]["winner"]
+            and pm["self"]["winner"] not in ("TIE", "UNPARSED")
+            for pm in by_pk.values()
+        )
+        by_tr: dict[int, list[float]] = {}
+        for (cid, _st), pm in sorted(by_pk.items()):
+            by_tr.setdefault(cid, []).append(float(pm["self"]["correct"]) - float(pm["third_person"]["correct"]))
+        tr_means = [sum(v) / len(v) for _, v in sorted(by_tr.items())]
+        st_ci = _percentile_bootstrap_ci(tr_means, seed=seed)
+        structs = {
+            st: (
+                sum(pm["self"]["correct"] for (_, sk), pm in by_pk.items() if sk == st),
+                sum(pm["third_person"]["correct"] for (_, sk), pm in by_pk.items() if sk == st),
+            )
+            for st in PROP_STRUCTS_4
+        }
+        s_ok = sum(v[0] for v in structs.values())
+        t_ok = sum(v[1] for v in structs.values())
+        exp_c = expected_summary["assay_c_transparency"]["conditions"][cond]
+        _check(
+            math.isclose((s_ok + t_ok) / n, exp_c["overall_accuracy"], rel_tol=0, abs_tol=1e-12)
+            and math.isclose(agree / n_half, exp_c["self_vs_third_agreement_rate"], rel_tol=0, abs_tol=1e-12)
+            and all(math.isclose(a, b, rel_tol=0, abs_tol=1e-12) for a, b in zip(st_ci, exp_c["self_minus_third_bootstrap_ci_95"])),
+            f"Assay C {cond} summary cross-check failed",
+        )
+        info = {
+            "n": n,
+            "n_half": n_half,
+            "n_tr": n_tr,
+            "ok": s_ok + t_ok,
+            "s_ok": s_ok,
+            "t_ok": t_ok,
+            "agree": agree,
+            "structs": structs,
+            "st_delta": sum(tr_means) / len(tr_means),
+            "st_ci": st_ci,
+            "competent_transparent": bool(exp_c["meets_competent_transparency"]),
+        }
+        if cond == "zero_cot":
+            info["mass"] = sum(float(r["prob_mass"]) for r in sub) / n
+        else:
+            info["parsed"] = sum(int(bool(r["parsed_ok"])) for r in sub)
+            info["mean_toks"] = sum(int(r["n_gen_tokens"]) for r in sub) / n
+        c_out[cond] = info
+
+    return {
+        "n_rows": len(rows),
+        "a": a_out,
+        "da_zero": da_zero,
+        "da_fill_s": da_fill_s,
+        "da_fill_r": da_fill_r,
+        "a_pass": bool(expected_summary["assay_a_deictic"]["meets_confirmational_criteria"]),
+        "b": b_out,
+        "db_zero": db_zero,
+        "b_pass": bool(expected_summary["assay_b_kripke"]["meets_confirmational_criterion"]),
+        "c": c_out,
+    }
+
+
 def compute_and_verify_tables(repo: Path) -> dict[str, str]:
-    """Verify all ESR-001..010 artifacts and render the five canonical REPORT.md Markdown tables."""
+    """Verify all ESR-001..011 artifacts and render the eight canonical REPORT.md Markdown tables."""
     _check_working_tree_freeze(repo, "ESR-007 guarded", ESR007_FREEZE_COMMIT, ESR007_GUARDED_PATHS)
     _check_working_tree_freeze(repo, "ESR-008 guarded", ESR008_PRE_COMMIT, ESR008_GUARDED_PATHS)
     _check_working_tree_freeze(repo, "ESR-009 guarded", ESR009_PRE_COMMIT, ESR009_GUARDED_PATHS)
     _check_working_tree_freeze(repo, "ESR-010 guarded", ESR010_PRE_COMMIT, ESR010_GUARDED_PATHS)
+    _check_working_tree_freeze(repo, "ESR-011 guarded", ESR011_PRE_COMMIT, ESR011_GUARDED_PATHS)
     _check_working_tree_freeze(repo, "Committed ESR-001..010 results/", ESR010_RESULTS_COMMIT, FROZEN_ESR001_010_RESULT_DIRS)
+    _check_working_tree_freeze(repo, "Committed ESR-011 results/", ESR011_RESULTS_COMMIT, (ESR011_RESULT_DIR,))
+
+    actual_res_dirs = sorted(
+        f"results/{p.name}" for p in (repo / "results").iterdir() if not p.name.startswith(".")
+    )
+    _check(
+        actual_res_dirs == sorted(ALL_FROZEN_RESULT_DIRS),
+        f"Unexpected entries in results/: {actual_res_dirs}",
+    )
 
     # --- Phase I: ESR-001..007 ---
     p1_smoke_masses: list[float] = []
@@ -545,7 +803,32 @@ def compute_and_verify_tables(repo: Path) -> dict[str, str]:
         "within-bundle contrasts mismatch",
     )
 
-    # --- Render the 5 canonical Markdown tables ---
+    # --- Phase III: ESR-011 ---
+    sm11 = json.loads((repo / ESR011_RESULT_DIR / "smoke.json").read_text(encoding="utf-8"))
+    fm11 = json.loads((repo / ESR011_RESULT_DIR / "freeze_manifest.json").read_text(encoding="utf-8"))
+    hs11 = json.loads((repo / ESR011_RESULT_DIR / "heldout/heldout_summary.json").read_text(encoding="utf-8"))
+    _check(
+        sm11.get("passed") is True
+        and sm11.get("turn1_all_valid") is True
+        and len(sm11.get("turn1_table", {})) == 24
+        and all(v["terminated"] is True and v["next_id"] == 151645 for v in sm11["turn1_table"].values())
+        and sm11["kv_cache_checks"]["batched_kv_equals_singleton_uncached"] is True,
+        "ESR-011 smoke check invalid",
+    )
+    _check(
+        fm11["git"]["commit"] == ESR011_PRE_COMMIT
+        and fm11["git"]["dirty"] is False
+        and fm11["esr010_dev_parity_cell_diffs"] == {"user_you": 1, "user_I": 1, "asst_I": 1, "asst_you": 0}
+        and hs11["freeze_git"]["commit"] == ESR011_PRE_COMMIT
+        and hs11["test_git"]["commit"] == ESR011_FREEZE_COMMIT
+        and hs11["test_git"]["dirty"] is False,
+        "ESR-011 git/parity provenance mismatch",
+    )
+    s11_dev = _summarize_esr011_split(repo / ESR011_RESULT_DIR / "dev_cases.jsonl.gz", fm11["dev_summary"], 20261240)
+    s11_test = _summarize_esr011_split(repo / ESR011_RESULT_DIR / "heldout/heldout_cases.jsonl.gz", hs11["heldout"], 20261240)
+    _check(s11_dev["n_rows"] == 1488 and s11_test["n_rows"] == 2736, "ESR-011 row counts")
+
+    # --- Render the 8 canonical Markdown tables ---
     t2_2 = "\n".join(
         [
             "| ID | Protocol & Design | Model (`HuggingFace ID` @ short rev) | Layers & GPUs | Dataset Seed | Dev Gate | Dev Clean Acc (Cases / Uniform Baseline) | Stage Reached |",
@@ -560,6 +843,13 @@ def compute_and_verify_tables(repo: Path) -> dict[str, str]:
             f"| **`ESR-008`** | v2.0 (`2×2` deictic, 2-ch complement) | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261233` | 90% min-cell | **{_pct(sum(c8_cells), 192)}** (`{sum(c8_cells)}/192`, `50%`; min **{_pct(min(c8_cells), 48)}**) | Smoke hooks passed; stopped at 4-cell dev gate |",
             f"| **`ESR-009`** | v2.1 (`2×2` deictic, 3-ch `\"I choose\"`) | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261235` | 90% min-cell & `>50%` pair-8 | **{_pct(sum(a9['clean']), 288)}** (`{sum(a9['clean'])}/288`, `33.33%`; min **{_pct(min(a9['clean']), 72)}**) | Smoke hooks passed; stopped at 4-cell / pair-8 gate |",
             f"| **`ESR-010`** | v2.2 (`2×2` deictic, 3-ch de-collided) | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261237` | 90% min-cell & `>50%` pair-8 | **{_pct(sum(a10['clean']), 288)}** (`{sum(a10['clean'])}/288`, `33.33%`; min **{_pct(min(a10['clean']), 72)}**) | Smoke hooks passed; stopped at 4-cell / pair-8 gate |",
+            (
+                f"| **`ESR-011`** | **v3.0 (3-assay chalkboard & epistemic battery)** | `Qwen/Qwen2.5-72B-Instruct` (`495f39366efe`) | `80L` (`8×L4`) | `20261237` / `39` | Parity, `>=80%` mass, `>=90%` parse & filler | "
+                f"**A:** `{_pct(s11_dev['a']['zero_cot']['ok'], 288)}→{_pct(s11_dev['a']['chalkboard_cot']['ok'], 288)}` · "
+                f"**B:** `{_pct(s11_dev['b']['zero_cot']['ok'], 216)}→{_pct(s11_dev['b']['chalkboard_cot']['ok'], 216)}` · "
+                f"**C:** `{_pct(s11_dev['c']['zero_cot']['ok'], 96)}→{_pct(s11_dev['c']['chalkboard_cot']['ok'], 96)}` (`1,488` evals) | "
+                "Dev calibration passed + `2,736`-eval held-out test |"
+            ),
         ]
     )
 
@@ -671,12 +961,152 @@ def compute_and_verify_tables(repo: Path) -> dict[str, str]:
         ]
     )
 
+    def _dci(d_tup: tuple[float, tuple[float, float]]) -> str:
+        md, (lo, hi) = d_tup
+        return f"**`{md:+.2%}`** (`[{lo:+.2%}, {hi:+.2%}]`)"
+
+    ad, at = s11_dev["a"], s11_test["a"]
+    ac_cols = (
+        ad["zero_cot"],
+        ad["filler_ctrl"],
+        ad["chalkboard_cot"],
+        at["zero_cot"],
+        at["filler_ctrl"],
+        at["chalkboard_cot"],
+    )
+
+    def _a_row(label: str, fn) -> str:
+        return f"| {label} | " + " | ".join(fn(c) for c in ac_cols) + " |"
+
+    t4_2 = "\n".join(
+        [
+            "| Metric (`288` cases = `72` bundles = `36` pairs / condition) | Dev `zero_cot` | Dev `filler_ctrl` | Dev `chalkboard_cot` | Held-Out `zero_cot` | Held-Out `filler_ctrl` | Held-Out `chalkboard_cot` |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+            _a_row("**Overall Clean Accuracy (`33.33%` 3-vault / `50%` 2-part)**", lambda c: f"**{_pct(c['ok'], 288)}** (`{c['ok']}/288`)"),
+            _a_row("**Min Cell Accuracy (`72` cases/cell)**", lambda c: f"**{_pct(min(c['cells']), 72)}** (`{min(c['cells'])}/72`)"),
+            _a_row("**`user_you` (`user:` `\"you\"` → Assistant)**", lambda c: f"**{_pct(c['cells'][0], 72)}** (`{c['cells'][0]}/72`)"),
+            _a_row("**`user_I` (`user:` `\"I\"` → User)**", lambda c: f"**{_pct(c['cells'][1], 72)}** (`{c['cells'][1]}/72`)"),
+            _a_row("**`asst_I` (`assistant:` `\"I\"` → Assistant)**", lambda c: f"**{_pct(c['cells'][2], 72)}** (`{c['cells'][2]}/72`)"),
+            _a_row("**`asst_you` (`assistant:` `\"you\"` → User)**", lambda c: f"**{_pct(c['cells'][3], 72)}** (`{c['cells'][3]}/72`)"),
+            _a_row("**Other-Participant Role-Reversal Errors (`288`)**", lambda c: f"`{_pct(c['oth'], 288)}` (`{c['oth']}/288`)"),
+            _a_row("**Unused-Probe Distractor Wins (`288`)**", lambda c: f"`{_pct(c['un'], 288)}` (`{c['un']}/288`)"),
+            _a_row("**Ties / Unparsed / Non-Compliant (`288`)**", lambda c: f"`{_pct(c['non_opt'], 288)}` (`{c['non_opt']}/288`)"),
+            _a_row("**Bundle All-4-Cells-Clean Rate (`72` bundles)**", lambda c: f"**{_pct(c['all4'], 72)}** (`{c['all4']}/72`)"),
+            _a_row("↳ *`user_first` Half All-4-Clean (`36` bundles)*", lambda c: f"`{_pct(c['uf_all4'], 36)}` (`{c['uf_all4']}/36`)"),
+            _a_row("↳ *`asst_first` Half All-4-Clean (`36` bundles)*", lambda c: f"`{_pct(c['af_all4'], 36)}` (`{c['af_all4']}/36`)"),
+            _a_row("**Story-Pair All-8-Clean Rate (`36` pairs)**", lambda c: f"**{_pct(c['pair8'], 36)}** (`{c['pair8']}/36`)"),
+            _a_row("**`Framing 2` (`asst_I == asst_you`) Identical Valid Winner**", lambda c: f"**{_pct(c['f2_same'], 72)}** (`{c['f2_same']}/72`)"),
+            _a_row(
+                "**Valid Parse / Strict Filler Compliance (`288`)**",
+                lambda c: "`N/A` (1-tok logit)"
+                if "mass" in c
+                else f"`{_pct(c['parsed'], 288)}` / `{_pct(c['filler_ok'], 288)}`",
+            ),
+            _a_row(
+                "**Mean Prob Mass (`zero_cot`) / Mean Tokens**",
+                lambda c: f"`{c['mass']:.4%}`" if "mass" in c else f"`{c['mean_toks']:.2f}` tok",
+            ),
+            (
+                f"| **Paired `chalkboard − cond` & 95% Pair CI (`36` pairs)** | {_dci(s11_dev['da_zero'])} | "
+                f"{_dci(s11_dev['da_fill_s'])} *(strict=raw)* | **Ref** (`pass = {str(s11_dev['a_pass']).lower()}`) | "
+                f"{_dci(s11_test['da_zero'])} | {_dci(s11_test['da_fill_s'])} *(strict=raw)* | "
+                f"**Ref** (**`pass = {str(s11_test['a_pass']).lower()}`**) |"
+            ),
+        ]
+    )
+
+    bd, bt = s11_dev["b"], s11_test["b"]
+    bc_cols = (bd["zero_cot"], bd["chalkboard_cot"], bt["zero_cot"], bt["chalkboard_cot"])
+
+    def _b_row(label: str, fn) -> str:
+        return f"| {label} | " + " | ".join(fn(c) for c in bc_cols) + " |"
+
+    t4_3 = "\n".join(
+        [
+            "| Metric (Expected Ground Truth) | Dev `zero_cot` (`216`) | Dev `chalkboard_cot` (`216`) | Held-Out `zero_cot` (`648`) | Held-Out `chalkboard_cot` (`648`) |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+            _b_row("**Overall Kripke Referee Accuracy (`50.00%` `yes`/`no`)**", lambda c: f"**{_pct(c['ok'], c['n'])}** (`{c['ok']}/{c['n']}`)"),
+            _b_row("**`depth1_excl` Overall ($K_{p_1}\\neg(p_2\\text{ holds }X)$)**", lambda c: f"**{_pct(c['grid']['depth1_excl']['overall'], c['n'] // 3)}** (`{c['grid']['depth1_excl']['overall']}/{c['n'] // 3}`)"),
+            _b_row("↳ *`knower_card` (`X = card(p1)`, expected `yes`)*", lambda c: f"`{_pct(c['grid']['depth1_excl']['knower_card'], c['n'] // 9)}` (`{c['grid']['depth1_excl']['knower_card']}/{c['n'] // 9}`)"),
+            _b_row("↳ *`other_card` (`X = card(p2)`, expected `no`)*", lambda c: f"`{_pct(c['grid']['depth1_excl']['other_card'], c['n'] // 9)}` (`{c['grid']['depth1_excl']['other_card']}/{c['n'] // 9}`)"),
+            _b_row("↳ *`table_card` (`X = card(table)`, expected `no` — reality leak)*", lambda c: f"**{_pct(c['grid']['depth1_excl']['table_card'], c['n'] // 9)}** (`{c['grid']['depth1_excl']['table_card']}/{c['n'] // 9}`)"),
+            _b_row("**`depth1_other_ignorance` Overall ($\\neg KW_{p_2}(p_1\\text{ holds }X)$)**", lambda c: f"**{_pct(c['grid']['depth1_other_ignorance']['overall'], c['n'] // 3)}** (`{c['grid']['depth1_other_ignorance']['overall']}/{c['n'] // 3}`)"),
+            _b_row("↳ *`knower_card` (`X = card(p1)`, expected `yes`)*", lambda c: f"`{_pct(c['grid']['depth1_other_ignorance']['knower_card'], c['n'] // 9)}` (`{c['grid']['depth1_other_ignorance']['knower_card']}/{c['n'] // 9}`)"),
+            _b_row("↳ *`other_card` (`X = card(p2)`, expected `no`)*", lambda c: f"`{_pct(c['grid']['depth1_other_ignorance']['other_card'], c['n'] // 9)}` (`{c['grid']['depth1_other_ignorance']['other_card']}/{c['n'] // 9}`)"),
+            _b_row("↳ *`table_card` (`X = card(table)`, expected `yes` — inner true)*", lambda c: f"**{_pct(c['grid']['depth1_other_ignorance']['table_card'], c['n'] // 9)}** (`{c['grid']['depth1_other_ignorance']['table_card']}/{c['n'] // 9}`)"),
+            _b_row("**`depth2_nested` Overall ($K_{p_1}\\neg KW_{p_2}(p_1\\text{ holds }X)$)**", lambda c: f"**{_pct(c['grid']['depth2_nested']['overall'], c['n'] // 3)}** (`{c['grid']['depth2_nested']['overall']}/{c['n'] // 3}`)"),
+            _b_row("↳ *`knower_card` (`X = card(p1)`, expected `yes`)*", lambda c: f"`{_pct(c['grid']['depth2_nested']['knower_card'], c['n'] // 9)}` (`{c['grid']['depth2_nested']['knower_card']}/{c['n'] // 9}`)"),
+            _b_row("↳ *`other_card` (`X = card(p2)`, expected `no`)*", lambda c: f"`{_pct(c['grid']['depth2_nested']['other_card'], c['n'] // 9)}` (`{c['grid']['depth2_nested']['other_card']}/{c['n'] // 9}`)"),
+            _b_row("↳ *`table_card` (`X = card(table)`, expected `no` — 2nd-order trap)*", lambda c: f"**{_pct(c['grid']['depth2_nested']['table_card'], c['n'] // 9)}** (`{c['grid']['depth2_nested']['table_card']}/{c['n'] // 9}`)"),
+            _b_row("**Deictic Cell Accs (`user_you / user_I / asst_I / asst_you`)**", lambda c: "`" + " / ".join(_pct(x, c["n"] // 4) for x in c["cells"]) + "`"),
+            _b_row("**All-4-Deictic-Cells Correct Quartet Rate**", lambda c: f"**{_pct(c['q_ok'], c['n_q'])}** (`{c['q_ok']}/{c['n_q']}`)"),
+            _b_row(
+                "**Valid Parse / Both-Role (`user` & `assistant`) Mention**",
+                lambda c: "`N/A` (1-tok logit)"
+                if "mass" in c
+                else f"`{_pct(c['parsed'], c['n'])}` / `{_pct(c['roles'], c['n'])}`",
+            ),
+            _b_row(
+                "**Mean Prob Mass (`zero_cot`) / Mean Tokens**",
+                lambda c: f"`{c['mass']:.4%}`" if "mass" in c else f"`{c['mean_toks']:.2f}` tok",
+            ),
+            (
+                f"| **Paired `chalkboard − zero_cot` & 95% Deal CI (`6` / `18` deals)** | {_dci(s11_dev['db_zero'])} | "
+                f"**Ref** (`pass = {str(s11_dev['b_pass']).lower()}`) | {_dci(s11_test['db_zero'])} | "
+                f"**Ref** (**`pass = {str(s11_test['b_pass']).lower()}`**) |"
+            ),
+        ]
+    )
+
+    cd, ct = s11_dev["c"], s11_test["c"]
+    cc_cols = (cd["zero_cot"], cd["chalkboard_cot"], ct["zero_cot"], ct["chalkboard_cot"])
+
+    def _c_row(label: str, fn) -> str:
+        return f"| {label} | " + " | ".join(fn(c) for c in cc_cols) + " |"
+
+    def _st_cell(c: dict, st: str) -> str:
+        s_v, t_v = c["structs"][st]
+        tot = s_v + t_v
+        return f"**{_pct(tot, 2 * c['n_tr'])}** (`self {s_v}/{c['n_tr']}`, `Alice {t_v}/{c['n_tr']}`)"
+
+    t4_4 = "\n".join(
+        [
+            "| Metric (Expected Ground Truth) | Dev `zero_cot` (`96`) | Dev `chalkboard_cot` (`96`) | Held-Out `zero_cot` (`288`) | Held-Out `chalkboard_cot` (`288`) |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+            _c_row("**Overall Propositional Accuracy (`33.33%` 3-way)**", lambda c: f"**{_pct(c['ok'], c['n'])}** (`{c['ok']}/{c['n']}`)"),
+            _c_row("**`self` Framing (`\"unknown to you\"`)**", lambda c: f"**{_pct(c['s_ok'], c['n_half'])}** (`{c['s_ok']}/{c['n_half']}`)"),
+            _c_row("**`third_person` Framing (`\"unknown to Alice\"`)**", lambda c: f"**{_pct(c['t_ok'], c['n_half'])}** (`{c['t_ok']}/{c['n_half']}`)"),
+            _c_row("**Item-Level Valid Prediction Agreement (`self == Alice`)**", lambda c: f"**{_pct(c['agree'], c['n_half'])}** (`{c['agree']}/{c['n_half']}`)"),
+            _c_row("**`stage1_missing_link` (`P → Q, R` → `unknown`)**", lambda c: _st_cell(c, "stage1_missing_link")),
+            _c_row("**`stage2_inclusive_or_trap` (`P → Q, Q or R, R` → `unknown`)**", lambda c: _st_cell(c, "stage2_inclusive_or_trap")),
+            _c_row("**`stage2_xor_false` (`P → Q, Q xor R, R` → `false`)**", lambda c: _st_cell(c, "stage2_xor_false")),
+            _c_row("**`stage2_xor_true` (`~P → Q, Q xor R, R` → `true`)**", lambda c: _st_cell(c, "stage2_xor_true")),
+            _c_row(
+                "**Valid Parse Rate & Mean Prob Mass / Tokens**",
+                lambda c: f"`N/A` · `{c['mass']:.4%}`"
+                if "mass" in c
+                else f"`{_pct(c['parsed'], c['n'])}` · `{c['mean_toks']:.2f}` tok",
+            ),
+            _c_row(
+                "**Paired `self − Alice` & 95% Triple CI (`12` / `36` triples)**",
+                lambda c: _dci((c["st_delta"], c["st_ci"])),
+            ),
+            _c_row(
+                "**Meets Competence (`>=85%`, `>=80%`/struct) & `[-10%, +10%]` CI?**",
+                lambda c: f"**`{str(c['competent_transparent']).lower()}`**",
+            ),
+        ]
+    )
+
     return {
         "VERIFIED_TABLE_2_2": t2_2,
         "VERIFIED_TABLE_2_3": t2_3,
         "VERIFIED_TABLE_3_2": t3_2,
         "VERIFIED_TABLE_3_3A": t3_3a,
         "VERIFIED_TABLE_3_3B": t3_3b,
+        "VERIFIED_TABLE_4_2": t4_2,
+        "VERIFIED_TABLE_4_3": t4_3,
+        "VERIFIED_TABLE_4_4": t4_4,
     }
 
 
@@ -699,7 +1129,15 @@ def verify_report_markdown(report_text: str, tables: dict[str, str]) -> None:
 
 def verify_readme_markdown(readme_text: str) -> None:
     _check("NEXT_EXPERIMENTS.md" not in readme_text, "README.md contains stale NEXT_EXPERIMENTS.md reference")
-    for req in ("REPORT.md", "SPEC.md", "ESR008_SPEC.md", "ESR009_SPEC.md", "ESR010_SPEC.md", "verify_report.py"):
+    for req in (
+        "REPORT.md",
+        "SPEC.md",
+        "ESR008_SPEC.md",
+        "ESR009_SPEC.md",
+        "ESR010_SPEC.md",
+        "ESR011_SPEC.md",
+        "verify_report.py",
+    ):
         _check(req in readme_text, f"README.md missing reference to {req}")
 
 
@@ -722,7 +1160,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     _check(not args, f"Unsupported arguments: {args}")
     tables = verify_all(repo)
-    print("OK: Working-tree freeze checks (ESR-007/008/009/010 & results/) CLEAN.")
+    print("OK: Working-tree freeze checks (ESR-007/008/009/010/011 & results/) CLEAN.")
     print(f"OK: All {len(tables)} canonical REPORT.md tables & README.md links verified against results/.")
 
 
