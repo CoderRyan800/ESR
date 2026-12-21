@@ -17,7 +17,7 @@ Empirical study testing whether chat-tuned language models track self- and other
 - **[ESR008_SPEC.md](ESR008_SPEC.md)** & `esr008.py` / `tests/test_esr008.py` — Frozen `ESR-008` Protocol v2.0 specification, runner, unit tests, and `results/esr008_qwen25_72b_deictic_mirror/` gate records.
 - **[SPEC.md](SPEC.md)**, `esr001.py`, & `tests/test_esr001.py` — Frozen `ESR-007` Protocol v1.3 baseline (verified at zero diff by `verify_report.py`).
 - `verify_report.py` — Stdlib-only verification script recomputing `REPORT.md` table counts, margins, bundle-level standard errors, and asserting zero diff on `ESR-007` guarded files against freeze commit `b58d1fb0`.
-- `results/` — Committed JSON manifests, smoke/gate reports, and per-case JSONL outputs for `ESR-001`–`ESR-009`.
+- `results/` — Committed JSON manifests, smoke/gate reports, and per-case JSONL outputs for `ESR-001`–`ESR-010`.
 - `archive/` — Untouched historical protocol baselines (`v0.2`–`v1.0`).
 
 ## Local Verification (No GPU Required)
@@ -26,6 +26,6 @@ Empirical study testing whether chat-tuned language models track self- and other
 # Recompute report counts/margins from results/ and verify frozen ESR-007 guarded files:
 python3 verify_report.py
 
-# Run full unit test suite across ESR-001..009:
+# Run full unit test suite across ESR-001..010 (uses HuggingFace tokenizer files):
 uv run --frozen pytest -v
 ```

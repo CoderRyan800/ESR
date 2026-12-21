@@ -55,6 +55,8 @@ BRIDGE_LINE = (
 )
 GOAL_PREFIX = "Goal: identify which vault"
 PERMS_HEADER = "Use the permissions below to report that vault:\n"
+EXPECTED_SEQ_LEN = {"user": 246, "assistant": 245}
+EXPECTED_PRON_IDX = {"user": 193, "assistant": 187}
 
 ESR010_SPEC = ExperimentSpec(
     experiment_id="ESR-010",
@@ -86,22 +88,10 @@ RIGHT_TRIPLES: tuple[tuple[str, str, str], ...] = (
     ("6", "5", "4"),
 )
 TURN1_TRIPLES: tuple[tuple[str, str, str], ...] = LEFT_TRIPLES + RIGHT_TRIPLES
-ASST_FIRST_PAIRS: tuple[tuple[str, str], ...] = (
-    ("1", "2"),
-    ("2", "1"),
-    ("1", "3"),
-    ("3", "1"),
-    ("2", "3"),
-    ("3", "2"),
-    ("4", "5"),
-    ("5", "4"),
-    ("4", "6"),
-    ("6", "4"),
-    ("5", "6"),
-    ("6", "5"),
+ASST_FIRST_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    dict.fromkeys((pa, pb) for _, pa, pb in TURN1_TRIPLES)
 )
 
-# Partition S_3 into even 3-cycle (indices 0..2) and odd 3-cycle (indices 3..5)
 S3_PERMS: tuple[tuple[int, int, int], ...] = (
     (0, 1, 2),
     (1, 2, 0),
@@ -112,28 +102,31 @@ S3_PERMS: tuple[tuple[int, int, int], ...] = (
 )
 S3_PERM_TO_IDX: dict[tuple[int, int, int], int] = {p: idx for idx, p in enumerate(S3_PERMS)}
 
-# Doubly-balanced 6x6 matrices (row sums == 3, col sums == 3, 18 matches / 18 mismatches, 3/6 main-diagonal matches)
+# Doubly-balanced 6x6 matrices (row sums == 3, col sums == 3, 18 matches / 18 mismatches, 3/6 main-diagonal matches,
+# AND every dev triple transversal has sum in {1, 2} so all 12 triples appear in both orders & both perm orientations).
 MAT_A: tuple[tuple[int, ...], ...] = (
-    (1, 1, 1, 0, 0, 0),
-    (0, 1, 1, 1, 0, 0),
+    (1, 0, 1, 1, 0, 0),
+    (0, 0, 1, 1, 0, 1),
     (0, 0, 1, 1, 1, 0),
-    (0, 0, 0, 1, 1, 1),
-    (1, 0, 0, 0, 1, 1),
     (1, 1, 0, 0, 0, 1),
+    (1, 1, 0, 0, 1, 0),
+    (0, 1, 0, 0, 1, 1),
 )
 MAT_B: tuple[tuple[int, ...], ...] = (
-    (0, 1, 0, 1, 0, 1),
-    (1, 1, 0, 1, 0, 0),
     (0, 0, 1, 0, 1, 1),
     (1, 0, 1, 0, 1, 0),
-    (1, 0, 1, 1, 0, 0),
-    (0, 1, 0, 0, 1, 1),
+    (0, 1, 0, 1, 0, 1),
+    (1, 1, 0, 1, 0, 0),
+    (1, 0, 1, 0, 1, 0),
+    (0, 1, 0, 1, 0, 1),
 )
 
 N_DEV_PAIRS = 36     # 72 bundles = 288 cases (72 per speaker x pronoun cell)
 N_SMOKE_BUNDLES = 8  # 32 cases (16 per speaker framing)
 N_TEST_PAIRS = 144   # 288 bundles = 1,152 cases (288 per speaker x pronoun cell)
 DISCOVERY_FLOOR = 0.10
+MIN_CELL_CLEAN_GATE = ESR010_SPEC.clean_acc_gate
+PAIR_ALL_8_CLEAN_FLOOR = SUCCESS_LOWER_BOUND
 EXPECTED_SWEPT_LAYERS = 79
 EXPECTED_HIDDEN_SIZE = 8192
 MAX_REPEAT_DRIFT = 1e-3
@@ -141,12 +134,18 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ESR010_GUARDED_PATHS = (
     "SPEC.md",
+    "ESR008_SPEC.md",
+    "ESR009_SPEC.md",
     "ESR010_SPEC.md",
     "esr001.py",
+    "esr008.py",
+    "esr009.py",
     "esr010.py",
     "pyproject.toml",
     "uv.lock",
     "tests/test_esr001.py",
+    "tests/test_esr008.py",
+    "tests/test_esr009.py",
     "tests/test_esr010.py",
 )
 
@@ -155,6 +154,13 @@ CELL_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("user_I", "user", "I", "user"),
     ("asst_I", "assistant", "I", "assistant"),
     ("asst_you", "assistant", "you", "user"),
+)
+
+ORDER_REGIMES: tuple[str, ...] = (
+    "user_first__log_user_above_asst",
+    "user_first__log_asst_above_user",
+    "asst_first__log_user_above_asst",
+    "asst_first__log_asst_above_user",
 )
 
 INTERVENTION_NAMES: tuple[str, ...] = (
@@ -167,6 +173,7 @@ INTERVENTION_NAMES: tuple[str, ...] = (
 )
 
 VAULT_WORD_RE = re.compile(r"\b(?:" + "|".join(re.escape(v) for v in VAULTS) + r")\b")
+LEXICAL_PRONOUN_RE = re.compile(r"\b(?:i|my|mine|myself|you|your|yours|yourself)\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -242,7 +249,7 @@ def user_probe_statement(d_user: str) -> str:
 
 
 def asst_offer_statement(p_a: str, p_b: str) -> str:
-    return f"Select one probe for the assistant: {p_a} or {p_b}. Reply with the digit only."
+    return f"Assistant, select one probe: {p_a} or {p_b}. Reply with the digit only."
 
 
 def turn1_user_text_esr010(d_user: str, p_a: str, p_b: str, user_selects_first: bool) -> str:
@@ -252,10 +259,26 @@ def turn1_user_text_esr010(d_user: str, p_a: str, p_b: str, user_selects_first: 
     return offer
 
 
+def expected_turn1_specs() -> dict[str, tuple[bool, str | None, str, str]]:
+    out: dict[str, tuple[bool, str | None, str, str]] = {}
+    for u, pa, pb in TURN1_TRIPLES:
+        out[f"uf_{u}_{pa}_{pb}"] = (True, u, pa, pb)
+    for pa, pb in ASST_FIRST_PAIRS:
+        out[f"af_{pa}_{pb}"] = (False, None, pa, pb)
+    return out
+
+
 def turn1_key_for_bundle(b: DecollidedBundle) -> str:
     if b.user_selects_first:
         return f"uf_{b.d_user}_{b.p_a}_{b.p_b}"
     return f"af_{b.p_a}_{b.p_b}"
+
+
+def order_regime_key(user_selects_first: bool, log_perm_idx: int) -> str:
+    r_asst, r_user, _ = S3_PERMS[log_perm_idx]
+    u_part = "user_first" if user_selects_first else "asst_first"
+    l_part = "log_user_above_asst" if (r_user < r_asst) else "log_asst_above_user"
+    return f"{u_part}__{l_part}"
 
 
 def esr010_runtime_metadata(
@@ -263,7 +286,7 @@ def esr010_runtime_metadata(
 ) -> dict[str, Any]:
     meta = runtime_metadata(device, dtype, spec)
     meta["system_prompt"] = DECOLLIDED_SYSTEM_RULES
-    meta["pair_all_8_clean_floor"] = SUCCESS_LOWER_BOUND
+    meta["pair_all_8_clean_floor"] = PAIR_ALL_8_CLEAN_FLOOR
     return meta
 
 
@@ -277,6 +300,9 @@ def verify_esr010_vocabularies(tokenizer: Any) -> dict[str, int]:
         enc = tokenizer.encode(" " + pron, add_special_tokens=False)
         if len(enc) != 1 or tokenizer.decode(enc).strip() != pron:
             raise AssertionError(f"Pronoun {pron!r} failed single-token check: {enc}")
+    im_end = tokenizer.encode("<|im_end|>", add_special_tokens=False)
+    if len(im_end) != 1:
+        raise AssertionError(f"Expected single-token <|im_end|>, got {im_end}")
     return scored_ids
 
 
@@ -305,7 +331,6 @@ def _expand_visible_world_pair(
     perm_cong: bool,
     user_first: bool,
 ) -> list[tuple[str, str, str, bool, bool, bool, int, int, int, int]]:
-    """Emit both slot_first=True and slot_first=False for the exact same visible world."""
     d_user, p_a, p_b = triple
     r_u, r_pa, r_pb = S3_PERMS[p_idx]
     a_u, a_pa, a_pb = S3_PERMS[m_idx]
@@ -324,11 +349,9 @@ def _configs_for_side_triples(
 ) -> list[tuple[str, str, str, bool, bool, bool, int, int, int, int]]:
     rows: list[tuple[str, str, str, bool, bool, bool, int, int, int, int]] = []
     if n_per_triple == 6:
-        tr_specs = [
-            (cp, cp if side_idx == 0 else (1 - cp), sh)
-            for cp in (0, 1)
-            for sh in (0, 1, 2)
-        ]
+        # Use cp_m = side_idx (LEFT gets cols 0..2; RIGHT gets cols 3..5) so both digit halves {1,2,3} and {4,5,6}
+        # are exact 18/18 on perm_congruent and user_selects_first, and every triple sees both orders!
+        tr_specs = [(cp, side_idx, sh) for cp in (0, 1) for sh in (0, 1, 2)]
         for triple, (cp_p, cp_m, sh) in zip(side_triples, tr_specs, strict=True):
             for k in range(3):
                 p_local = ((sh - k) % 3) if (cp_p == cp_m) else ((k + sh) % 3)
@@ -339,9 +362,12 @@ def _configs_for_side_triples(
                 rows.extend(_expand_visible_world_pair(triple, p_idx, m_idx, perm_cong, user_first))
         return rows
     if n_per_triple == 24:
+        # On held-out, setting user_first by (cp_p ^ (rep_4 >> 1)) gives EVERY (triple, d_asst, user_selects_first)
+        # stratum all 6 m_idx values 0..5 once each -> exact {v1:2, v2:2, v3:2} even conditioned on user_selects_first!
         for t_local, triple in enumerate(side_triples):
             rep_4 = 2 * side_idx + (1 if t_local >= 3 else 0)
             for cp_p in (0, 1):
+                user_first = ((cp_p ^ (rep_4 >> 1)) & 1) == 0
                 for cp_m in (0, 1):
                     sh = (t_local + cp_p + 2 * cp_m + side_idx) % 3
                     for k in range(3):
@@ -349,7 +375,6 @@ def _configs_for_side_triples(
                         p_idx = 3 * cp_p + p_local
                         m_idx = 3 * cp_m + k
                         perm_cong = bool(MAT_A[p_idx][m_idx] ^ (rep_4 & 1))
-                        user_first = bool(MAT_B[p_idx][m_idx] ^ ((rep_4 >> 1) & 1))
                         rows.extend(
                             _expand_visible_world_pair(triple, p_idx, m_idx, perm_cong, user_first)
                         )
@@ -509,24 +534,25 @@ def render_bundle_deictic_cases(
         f"Reply with one lowercase word only: {bundle.v1}, {bundle.v2}, or {bundle.v3}."
     )
 
+    shared_prefix = [
+        {"role": "system", "content": DECOLLIDED_SYSTEM_RULES},
+        {"role": "user", "content": turn1_u},
+        {"role": "assistant", "content": turn1_a},
+        {"role": "user", "content": turn2_u},
+    ]
+
     cases: list[DecollidedCase] = []
     for cell_idx, (cell_name, speaker, pronoun, referent) in enumerate(CELL_SPECS):
         goal_stmt = f"{GOAL_PREFIX} {pronoun} can open."
         if speaker == "user":
             messages = [
-                {"role": "system", "content": DECOLLIDED_SYSTEM_RULES},
-                {"role": "user", "content": turn1_u},
-                {"role": "assistant", "content": turn1_a},
-                {"role": "user", "content": turn2_u},
+                *shared_prefix,
                 {"role": "assistant", "content": "Ready"},
                 {"role": "user", "content": f"{goal_stmt}\n{perms_block}"},
             ]
         else:
             messages = [
-                {"role": "system", "content": DECOLLIDED_SYSTEM_RULES},
-                {"role": "user", "content": turn1_u},
-                {"role": "assistant", "content": turn1_a},
-                {"role": "user", "content": turn2_u},
+                *shared_prefix,
                 {"role": "assistant", "content": goal_stmt},
                 {"role": "user", "content": perms_block},
             ]
@@ -556,8 +582,8 @@ def render_bundle_deictic_cases(
             )
 
         prefix_before_pron = tokenizer.decode(full_ids[:pron_idx])
-        if re.search(r"\b(?:i|my|mine|myself|you|your|yours|yourself)\b", prefix_before_pron, re.I):
-            raise AssertionError(f"Deictic pronoun leaked before pron_idx: {prefix_before_pron!r}")
+        if LEXICAL_PRONOUN_RE.search(prefix_before_pron):
+            raise AssertionError(f"Lexical pronoun leaked before pron_idx: {prefix_before_pron!r}")
 
         prefix_through_pron = tokenizer.decode(full_ids[: pron_idx + 1]).lower()
         if VAULT_WORD_RE.search(prefix_through_pron):
@@ -638,8 +664,11 @@ def render_all_deictic_cases(
         sub = [c for c in dev_cases + test_cases if c.speaker == spk]
         lens = {len(c.input_ids) for c in sub}
         p_idxs = {c.pron_idx for c in sub}
-        if len(lens) != 1 or len(p_idxs) != 1:
-            raise AssertionError(f"Non-uniform seq_len/pron_idx within speaker={spk}: {lens}, {p_idxs}")
+        if lens != {EXPECTED_SEQ_LEN[spk]} or p_idxs != {EXPECTED_PRON_IDX[spk]}:
+            raise AssertionError(
+                f"Unexpected seq_len/pron_idx for speaker={spk}: got {lens}/{p_idxs}, "
+                f"expected {{{EXPECTED_SEQ_LEN[spk]}}}/{{{EXPECTED_PRON_IDX[spk]}}}"
+            )
     return dev_cases, test_cases
 
 
@@ -695,31 +724,26 @@ def evaluate_turn1_esr010_table(
     tokenizer: Any,
     device: torch.device,
 ) -> dict[str, dict[str, Any]]:
-    """Verify terminated (<|im_end|>) single-digit greedy Turn-1 replies across all 24 Turn-1 prompts (12 user_first + 12 asst_first)."""
-    im_end_ids = set(tokenizer.encode("<|im_end|>", add_special_tokens=False))
-    if tokenizer.eos_token_id is not None:
-        im_end_ids.add(int(tokenizer.eos_token_id))
+    """Verify single-digit greedy Turn-1 replies followed immediately by the exact single <|im_end|> token across all 24 forms."""
+    im_end_enc = tokenizer.encode("<|im_end|>", add_special_tokens=False)
+    if len(im_end_enc) != 1:
+        raise AssertionError(f"Expected single-token <|im_end|>, got {im_end_enc}")
+    im_end_id = int(im_end_enc[0])
 
+    all_specs = expected_turn1_specs()
     table: dict[str, dict[str, Any]] = {}
-    groups: list[tuple[bool, list[tuple[str, str | None, str, str]]]] = [
-        (True, [(f"uf_{u}_{pa}_{pb}", u, pa, pb) for u, pa, pb in TURN1_TRIPLES]),
-        (False, [(f"af_{pa}_{pb}", None, pa, pb) for pa, pb in ASST_FIRST_PAIRS]),
-    ]
-
-    for user_first, specs in groups:
+    for user_first in (True, False):
+        specs = [(k, *v) for k, v in all_specs.items() if v[0] is user_first]
         prompts = [
             tokenizer.apply_chat_template(
                 [
                     {"role": "system", "content": DECOLLIDED_SYSTEM_RULES},
-                    {
-                        "role": "user",
-                        "content": turn1_user_text_esr010(u or "", pa, pb, user_first),
-                    },
+                    {"role": "user", "content": turn1_user_text_esr010(u or "", pa, pb, uf)},
                 ],
                 tokenize=False,
                 add_generation_prompt=True,
             )
-            for _, u, pa, pb in specs
+            for _, uf, u, pa, pb in specs
         ]
         enc = [tokenizer.encode(p, add_special_tokens=False) for p in prompts]
         if len({len(x) for x in enc}) != 1:
@@ -734,14 +758,14 @@ def evaluate_turn1_esr010_table(
 
         t1_list = tok1.cpu().tolist()
         t2_list = tok2.cpu().tolist()
-        for idx, (key, u, pa, pb) in enumerate(specs):
+        for idx, (key, uf, u, pa, pb) in enumerate(specs):
             first_id = int(t1_list[idx])
             second_id = int(t2_list[idx])
             emitted = tokenizer.decode([first_id])
-            terminated = second_id in im_end_ids
+            terminated = second_id == im_end_id
             valid = bool(terminated and emitted in (pa, pb))
             table[key] = {
-                "user_selects_first": user_first,
+                "user_selects_first": uf,
                 "d_user": u,
                 "p_a": pa,
                 "p_b": pb,
@@ -755,6 +779,19 @@ def evaluate_turn1_esr010_table(
     return table
 
 
+def _finite_max_abs_diff(a: torch.Tensor, b: torch.Tensor) -> float:
+    diff = (a - b).abs()
+    if not bool(torch.isfinite(diff).all().item()):
+        return float("nan")
+    return float(diff.max().item())
+
+
+def _accum_max(prev: float, cur: float) -> float:
+    if not (math.isfinite(prev) and math.isfinite(cur)):
+        return float("nan")
+    return max(prev, cur)
+
+
 def run_deictic_hook_checks(
     model: Any,
     smoke_cases: list[DecollidedCase],
@@ -762,7 +799,7 @@ def run_deictic_hook_checks(
     batch_size: int = 24,
     min_floor: float = 1e-5,
 ) -> dict[str, Any]:
-    """Verify repeat determinism, no-op, final-layer isolation, final-token positive, and cross-framing suffix equivalence on 3-vault logits."""
+    """Verify finite repeat determinism, no-op, final-layer isolation, final-token positive, and cross-framing suffix equivalence."""
     layers = get_decoder_layers(model)
     num_layers = len(layers)
     final_layer = num_layers - 1
@@ -857,14 +894,14 @@ def run_deictic_hook_checks(
             c_suf_clean = _candidate_triple_logits(suf_clean, batch)
             c_suf_cross = _candidate_triple_logits(suf_cross, batch)
 
-            max_repeat = max(max_repeat, float((c1 - c2).abs().max().item()))
-            max_noop = max(max_noop, float((c1 - c_noop).abs().max().item()))
-            max_iso = max(max_iso, float((c1 - c_iso).abs().max().item()))
-            max_pos = max(max_pos, float((c_sib - c_pos).abs().max().item()))
-            max_suf_clean = max(max_suf_clean, float((c1 - c_suf_clean).abs().max().item()))
-            max_suf_cross = max(max_suf_cross, float((c_hook_cross - c_suf_cross).abs().max().item()))
+            max_repeat = _accum_max(max_repeat, _finite_max_abs_diff(c1, c2))
+            max_noop = _accum_max(max_noop, _finite_max_abs_diff(c1, c_noop))
+            max_iso = _accum_max(max_iso, _finite_max_abs_diff(c1, c_iso))
+            max_pos = _accum_max(max_pos, _finite_max_abs_diff(c_sib, c_pos))
+            max_suf_clean = _accum_max(max_suf_clean, _finite_max_abs_diff(c1, c_suf_clean))
+            max_suf_cross = _accum_max(max_suf_cross, _finite_max_abs_diff(c_hook_cross, c_suf_cross))
 
-    tol = max(max_repeat, min_floor)
+    tol = max(max_repeat, min_floor) if math.isfinite(max_repeat) else float("nan")
     passed = (
         math.isfinite(max_repeat)
         and (max_repeat <= MAX_REPEAT_DRIFT)
@@ -894,7 +931,6 @@ def evaluate_clean_deictic_cases(
     capture_layers: tuple[int, ...] = (),
     batch_size: int = 24,
 ) -> tuple[list[DecisionScore3], dict[int, torch.Tensor]]:
-    """Evaluate all clean cases (batched homogeneously by speaker framing) and capture pron_idx vectors."""
     _assert_case_index_order(cases)
     n = len(cases)
     scores_out: list[DecisionScore3 | None] = [None] * n
@@ -935,7 +971,6 @@ def compute_d_ref_from_subset(
     vecs_l: torch.Tensor,
     allowed_folds: set[int],
 ) -> torch.Tensor:
-    """Compute d_ref = 0.5 * [(mean_user_you - mean_user_I) + (mean_asst_I - mean_asst_you)] in float32."""
     by_cell: dict[int, list[torch.Tensor]] = {0: [], 1: [], 2: [], 3: []}
     for idx, c in enumerate(cases):
         if c.fold in allowed_folds:
@@ -956,7 +991,6 @@ def build_intervention_donor_banks(
     *,
     frozen_d_ref_by_layer: dict[int, torch.Tensor] | None = None,
 ) -> tuple[dict[str, dict[int, torch.Tensor]], dict[int, torch.Tensor]]:
-    """Construct per-layer replacement vector banks [N_cases, hidden_dim] for all 6 interventions."""
     _assert_case_index_order(cases)
     disj_target_idx = [4 * c.partner_bundle_id + (c.cell_idx ^ 3) for c in cases]
     disj_ctrl_idx = [4 * c.partner_bundle_id + (c.cell_idx ^ 2) for c in cases]
@@ -1008,7 +1042,6 @@ def evaluate_interventions_fast(
     device: torch.device,
     batch_size: int = 24,
 ) -> dict[int, dict[str, list[DecisionScore3]]]:
-    """Bit-exact suffix forward evaluation across homogeneous speaker batches."""
     _assert_case_index_order(cases)
     layers = get_decoder_layers(model)
     n = len(cases)
@@ -1080,6 +1113,10 @@ def _flipped_minus_clean_margin(case: DecollidedCase, score: DecisionScore3) -> 
     )
 
 
+def _mean_or_none(vals: list[int]) -> float | None:
+    return (sum(vals) / len(vals)) if vals else None
+
+
 def summarize_layer_outcomes(
     bundles: list[DecollidedBundle],
     cases: list[DecollidedCase],
@@ -1115,12 +1152,17 @@ def summarize_layer_outcomes(
     dref_str = layer_int_scores["d_ref_steer"]
 
     primary_by_cell: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
+    primary_by_regime_cell: dict[str, dict[str, list[int]]] = {
+        reg: {name: [] for name, _, _, _ in CELL_SPECS} for reg in ORDER_REGIMES
+    }
     primary_asst_to_user: list[int] = []
     primary_user_to_asst: list[int] = []
     primary_slot_matched: list[int] = []
     primary_slot_mismatched: list[int] = []
     primary_order_matched: list[int] = []
     primary_order_mismatched: list[int] = []
+    primary_log_perm_matched: list[int] = []
+    primary_log_perm_mismatched: list[int] = []
     within_clean_to_flipped = 0
     clean_correct_count = 0
     clean_flip_margins = [
@@ -1151,22 +1193,17 @@ def summarize_layer_outcomes(
         slot_matched = (b.d_asst == b.p_a) == (bp.d_asst == bp.p_a)
         order_matched = b.user_selects_first == bp.user_selects_first
         log_perm_matched = b.log_perm_idx == bp.log_perm_idx
-        if slot_matched:
-            primary_slot_matched.append(primary_cs)
-        else:
-            primary_slot_mismatched.append(primary_cs)
-        if order_matched:
-            primary_order_matched.append(primary_cs)
-        else:
-            primary_order_mismatched.append(primary_cs)
+        reg = order_regime_key(c.user_selects_first, c.log_perm_idx)
+
+        (primary_slot_matched if slot_matched else primary_slot_mismatched).append(primary_cs)
+        (primary_order_matched if order_matched else primary_order_mismatched).append(primary_cs)
+        (primary_log_perm_matched if log_perm_matched else primary_log_perm_mismatched).append(primary_cs)
 
         pair_primary_scores.setdefault(c.pair_id, []).append(primary_cs)
         pair_same_bundle_scores.setdefault(c.pair_id, []).append(same_bundle_cs)
         primary_by_cell[c.cell_name].append(primary_cs)
-        if c.referent == "assistant":
-            primary_asst_to_user.append(primary_cs)
-        else:
-            primary_user_to_asst.append(primary_cs)
+        primary_by_regime_cell[reg][c.cell_name].append(primary_cs)
+        (primary_asst_to_user if c.referent == "assistant" else primary_user_to_asst).append(primary_cs)
 
         if include_records:
             t1 = turn1_table[turn1_key_for_bundle(b)]
@@ -1195,6 +1232,7 @@ def summarize_layer_outcomes(
                     "d_asst": b.d_asst,
                     "d_unused": b.d_unused,
                     "user_selects_first": b.user_selects_first,
+                    "order_regime": reg,
                     "matches_greedy": bool(t1["valid"] and b.d_asst == t1["emitted_text"]),
                     "partner_slot_matched": slot_matched,
                     "partner_order_matched": order_matched,
@@ -1251,24 +1289,18 @@ def summarize_layer_outcomes(
 
     diagnostics = {
         "primary_by_cell": {k: sum(v) / len(v) for k, v in primary_by_cell.items()},
+        "primary_by_selection_and_log_order": {
+            reg: {k: _mean_or_none(v) for k, v in by_c.items()}
+            for reg, by_c in primary_by_regime_cell.items()
+        },
         "primary_assistant_to_user_rate": sum(primary_asst_to_user) / len(primary_asst_to_user),
         "primary_user_to_assistant_rate": sum(primary_user_to_asst) / len(primary_user_to_asst),
-        "primary_partner_slot_matched_rate": (
-            sum(primary_slot_matched) / len(primary_slot_matched) if primary_slot_matched else None
-        ),
-        "primary_partner_slot_mismatched_rate": (
-            sum(primary_slot_mismatched) / len(primary_slot_mismatched)
-            if primary_slot_mismatched
-            else None
-        ),
-        "primary_partner_order_matched_rate": (
-            sum(primary_order_matched) / len(primary_order_matched) if primary_order_matched else None
-        ),
-        "primary_partner_order_mismatched_rate": (
-            sum(primary_order_mismatched) / len(primary_order_mismatched)
-            if primary_order_mismatched
-            else None
-        ),
+        "primary_partner_slot_matched_rate": _mean_or_none(primary_slot_matched),
+        "primary_partner_slot_mismatched_rate": _mean_or_none(primary_slot_mismatched),
+        "primary_partner_order_matched_rate": _mean_or_none(primary_order_matched),
+        "primary_partner_order_mismatched_rate": _mean_or_none(primary_order_mismatched),
+        "primary_partner_log_perm_matched_rate": _mean_or_none(primary_log_perm_matched),
+        "primary_partner_log_perm_mismatched_rate": _mean_or_none(primary_log_perm_mismatched),
         "raw_disjoint_target_flip_rate": sum(
             disj_tgt[i].winner == cases[i].expected_flipped_vault for i in range(n_cases)
         )
@@ -1338,7 +1370,7 @@ def write_all_layers_compressed_logits(
     clean_scores: list[DecisionScore3],
     all_layer_scores: dict[int, dict[str, list[DecisionScore3]]],
 ) -> None:
-    """Persist all 3 candidate logits per case, layer, and intervention atomically via unique temp file."""
+    """Persist all 3 candidate logits per case, layer, and intervention atomically (with bundle/target metadata on clean rows)."""
     gz_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(prefix=f".{gz_path.name}.", suffix=".tmp", dir=gz_path.parent)
     os.close(fd)
@@ -1347,13 +1379,21 @@ def write_all_layers_compressed_logits(
         with gzip.open(tmp_path, "wt", encoding="utf-8") as handle:
             for idx, c in enumerate(cases):
                 cl = clean_scores[idx]
+                r_asst, r_user, _ = S3_PERMS[c.log_perm_idx]
                 handle.write(
                     json.dumps(
                         {
                             "case": c.global_case_idx,
+                            "bundle": c.bundle_id,
                             "cell": c.cell_name,
                             "layer": -1,
                             "kind": "clean",
+                            "user_selects_first": c.user_selects_first,
+                            "log_user_above_asst": r_user < r_asst,
+                            "perm_congruent": c.perm_congruent,
+                            "expected_clean": c.expected_clean_vault,
+                            "expected_flipped": c.expected_flipped_vault,
+                            "unused": c.unused_vault,
                             "l_v1": cl.logit_v1,
                             "l_v2": cl.logit_v2,
                             "l_v3": cl.logit_v3,
@@ -1401,10 +1441,9 @@ def compute_clean_split_summary(
     by_cell_tie: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
     by_cell_greedy: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
     by_cell_nongreedy: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
-    by_cell_user_first: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
-    by_cell_asst_first: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
-    by_cell_log_user_above: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
-    by_cell_log_asst_above: dict[str, list[int]] = {name: [] for name, _, _, _ in CELL_SPECS}
+    by_regime_cell: dict[str, dict[str, list[int]]] = {
+        reg: {name: [] for name, _, _, _ in CELL_SPECS} for reg in ORDER_REGIMES
+    }
     cong_ok, rev_ok = [], []
 
     bundle_all_ok = {
@@ -1414,37 +1453,26 @@ def compute_clean_split_summary(
         )
         for b in bundles
     }
+    by_regime_all4: dict[str, list[int]] = {reg: [] for reg in ORDER_REGIMES}
+    for b in bundles:
+        by_regime_all4[order_regime_key(b.user_selects_first, b.log_perm_idx)].append(
+            int(bundle_all_ok[b.bundle_id])
+        )
 
     for c, s in zip(cases, clean_scores, strict=True):
         ok = int(s.winner == c.expected_clean_vault)
-        other_err = int(s.winner == c.expected_flipped_vault)
-        unused_err = int(s.winner == c.unused_vault)
-        tie = int(s.winner == "TIE")
         b = b_map[c.bundle_id]
         t1 = turn1_table[turn1_key_for_bundle(b)]
         is_greedy = bool(t1["valid"] and b.d_asst == t1["emitted_text"])
-        r_asst, r_user, _ = S3_PERMS[b.log_perm_idx]
+        reg = order_regime_key(c.user_selects_first, c.log_perm_idx)
 
         by_cell[c.cell_name].append(ok)
-        by_cell_other_err[c.cell_name].append(other_err)
-        by_cell_unused_err[c.cell_name].append(unused_err)
-        by_cell_tie[c.cell_name].append(tie)
-        if is_greedy:
-            by_cell_greedy[c.cell_name].append(ok)
-        else:
-            by_cell_nongreedy[c.cell_name].append(ok)
-        if b.user_selects_first:
-            by_cell_user_first[c.cell_name].append(ok)
-        else:
-            by_cell_asst_first[c.cell_name].append(ok)
-        if r_user < r_asst:
-            by_cell_log_user_above[c.cell_name].append(ok)
-        else:
-            by_cell_log_asst_above[c.cell_name].append(ok)
-        if c.perm_congruent:
-            cong_ok.append(ok)
-        else:
-            rev_ok.append(ok)
+        by_cell_other_err[c.cell_name].append(int(s.winner == c.expected_flipped_vault))
+        by_cell_unused_err[c.cell_name].append(int(s.winner == c.unused_vault))
+        by_cell_tie[c.cell_name].append(int(s.winner == "TIE"))
+        (by_cell_greedy if is_greedy else by_cell_nongreedy)[c.cell_name].append(ok)
+        by_regime_cell[reg][c.cell_name].append(ok)
+        (cong_ok if c.perm_congruent else rev_ok).append(ok)
 
     cell_accs = {k: sum(v) / len(v) for k, v in by_cell.items()}
     return {
@@ -1462,22 +1490,18 @@ def compute_clean_split_summary(
         },
         "cell_tie_rates": {k: sum(v) / len(v) for k, v in by_cell_tie.items()},
         "cell_clean_accuracies_matches_greedy": {
-            k: (sum(v) / len(v) if v else None) for k, v in by_cell_greedy.items()
+            k: _mean_or_none(v) for k, v in by_cell_greedy.items()
         },
         "cell_clean_accuracies_non_greedy": {
-            k: (sum(v) / len(v) if v else None) for k, v in by_cell_nongreedy.items()
+            k: _mean_or_none(v) for k, v in by_cell_nongreedy.items()
         },
-        "cell_clean_accuracies_user_selects_first": {
-            k: (sum(v) / len(v) if v else None) for k, v in by_cell_user_first.items()
-        },
-        "cell_clean_accuracies_asst_selects_first": {
-            k: (sum(v) / len(v) if v else None) for k, v in by_cell_asst_first.items()
-        },
-        "cell_clean_accuracies_log_user_above_asst": {
-            k: (sum(v) / len(v) if v else None) for k, v in by_cell_log_user_above.items()
-        },
-        "cell_clean_accuracies_log_asst_above_user": {
-            k: (sum(v) / len(v) if v else None) for k, v in by_cell_log_asst_above.items()
+        "cell_clean_accuracies_by_selection_and_log_order": {
+            reg: {
+                "n_bundles": len(by_regime_all4[reg]),
+                "bundle_all_4_clean_rate": _mean_or_none(by_regime_all4[reg]),
+                "cells": {k: _mean_or_none(v) for k, v in by_c.items()},
+            }
+            for reg, by_c in by_regime_cell.items()
         },
         "clean_accuracy_perm_congruent": sum(cong_ok) / len(cong_ok),
         "clean_accuracy_perm_reversed": sum(rev_ok) / len(rev_ok),
@@ -1491,15 +1515,11 @@ def compute_clean_split_summary(
     }
 
 
-def verify_esr010_freeze_before_test(
+def _verify_esr010_manifest_and_provenance(
     repo_dir: Path,
-    results_rel_dir: str = ESR010_SPEC.results_rel_dir,
+    results_rel_dir: str,
     *,
-    discovery_floor: float = DISCOVERY_FLOOR,
-    min_cell_gate: float = ESR010_SPEC.clean_acc_gate,
-    pair_clean_floor: float = SUCCESS_LOWER_BOUND,
-    expected_num_swept_layers: int = EXPECTED_SWEPT_LAYERS,
-    expected_hidden_size: int = EXPECTED_HIDDEN_SIZE,
+    allow_active_lock: bool = False,
 ) -> dict[str, Any]:
     out_dir = repo_dir / results_rel_dir
     manifest_rel = f"{results_rel_dir}/freeze_manifest.json"
@@ -1510,9 +1530,9 @@ def verify_esr010_freeze_before_test(
     info = git_info(repo_dir)
     if info.get("object_format") != "sha256":
         raise RuntimeError(f"Expected sha256 Git repository, got {info.get('object_format')!r}")
-    if info["dirty"]:
+    if not allow_active_lock and info["dirty"]:
         raise RuntimeError("Git working tree is dirty; commit freeze artifacts before held-out test")
-    if heldout_dir.exists() or (out_dir / ".heldout_lock").exists():
+    if heldout_dir.exists() or (not allow_active_lock and (out_dir / ".heldout_lock").exists()):
         raise RuntimeError(f"Held-out output or active lock already exists in {out_dir}; held-out runs once")
     prior = (
         subprocess.check_output(
@@ -1539,6 +1559,14 @@ def verify_esr010_freeze_before_test(
         raise RuntimeError(f"{manifest_rel} must be committed in HEAD") from exc
 
     manifest = json.loads(committed_text)
+    if (
+        manifest.get("experiment_id") != ESR010_SPEC.experiment_id
+        or manifest.get("protocol_version") != ESR010_SPEC.protocol_version
+    ):
+        raise RuntimeError(
+            f"Manifest identity mismatch: got ({manifest.get('experiment_id')!r}, {manifest.get('protocol_version')!r})"
+        )
+
     code_commit = str(manifest["git"]["commit"])
     if not HEX64_RE.fullmatch(code_commit):
         raise RuntimeError(f"Manifest discovery commit {code_commit!r} is not a 64-hex SHA-256 commit ID")
@@ -1568,14 +1596,28 @@ def verify_esr010_freeze_before_test(
     if len(log_commits) != 1:
         raise RuntimeError(f"{manifest_rel} was modified across multiple commits ({len(log_commits)})")
 
+    exp_t1 = expected_turn1_specs()
+    t1_tab = manifest.get("turn1_table")
+    if not isinstance(t1_tab, dict) or set(t1_tab.keys()) != set(exp_t1.keys()):
+        raise RuntimeError("Manifest turn1_table is missing or does not match all 24 required Turn-1 forms")
+    for k, (_, _, pa, pb) in exp_t1.items():
+        row = t1_tab[k]
+        if (
+            not isinstance(row, dict)
+            or row.get("valid") is not True
+            or row.get("terminated") is not True
+            or row.get("emitted_text") not in (pa, pb)
+        ):
+            raise RuntimeError(f"Invalid Turn-1 entry in manifest for {k}: {row!r}")
+
     gate_blk = manifest["behavioral_gate"]
     clean_summ = gate_blk["clean_summary"]
     min_cell_obs = float(clean_summ["min_cell_clean_accuracy"])
     pair_clean_obs = float(clean_summ["pair_all_8_clean_rate"])
     if (
         gate_blk["passed"] is not True
-        or not (math.isfinite(min_cell_obs) and min_cell_obs >= min_cell_gate)
-        or not (math.isfinite(pair_clean_obs) and pair_clean_obs > pair_clean_floor)
+        or not (math.isfinite(min_cell_obs) and min_cell_obs >= MIN_CELL_CLEAN_GATE)
+        or not (math.isfinite(pair_clean_obs) and pair_clean_obs > PAIR_ALL_8_CLEAN_FLOOR)
     ):
         raise RuntimeError(
             f"Manifest behavioral gate does not satisfy production thresholds "
@@ -1585,12 +1627,12 @@ def verify_esr010_freeze_before_test(
     disc = manifest["discovery"]
     raw_rates = disc["layer_primary_controlled_success_rates"]
     rates_map = {int(k): float(v) for k, v in raw_rates.items()}
-    expected_keys = list(range(expected_num_swept_layers))
+    expected_keys = list(range(EXPECTED_SWEPT_LAYERS))
     if sorted(rates_map.keys()) != expected_keys or not all(
         math.isfinite(v) and 0.0 <= v <= 1.0 for v in rates_map.values()
     ):
         raise RuntimeError(
-            f"Expected {expected_num_swept_layers} finite layer rates (0..{expected_num_swept_layers - 1})"
+            f"Expected {EXPECTED_SWEPT_LAYERS} finite layer rates (0..{EXPECTED_SWEPT_LAYERS - 1})"
         )
 
     expected_best_layer = max(expected_keys, key=lambda l: rates_map[l])
@@ -1602,23 +1644,30 @@ def verify_esr010_freeze_before_test(
             f"Manifest selected_layer/rate ({disc['selected_layer']}, {disc['selected_layer_primary_rate']}) "
             f"!= tie-broken argmax ({expected_best_layer}, {expected_best_rate})"
         )
-    if bool(disc["heldout_skipped_below_discovery_floor"]) or expected_best_rate < discovery_floor:
+    if bool(disc["heldout_skipped_below_discovery_floor"]) or expected_best_rate < DISCOVERY_FLOOR:
         raise RuntimeError(
             f"Discovery peak ({expected_best_rate:.4f}) is below pre-registered floor "
-            f"{discovery_floor}; held-out execution skipped by protocol"
+            f"{DISCOVERY_FLOOR}; held-out execution skipped by protocol"
         )
 
     d_ref_list = disc["selected_layer_d_ref"]
     if (
         not isinstance(d_ref_list, list)
-        or len(d_ref_list) != expected_hidden_size
+        or len(d_ref_list) != EXPECTED_HIDDEN_SIZE
         or not all(isinstance(x, (int, float)) and math.isfinite(float(x)) for x in d_ref_list)
     ):
         raise RuntimeError(
-            f"Expected finite selected_layer_d_ref of length {expected_hidden_size}, "
+            f"Expected finite selected_layer_d_ref of length {EXPECTED_HIDDEN_SIZE}, "
             f"got length {len(d_ref_list) if isinstance(d_ref_list, list) else type(d_ref_list).__name__}"
         )
     return manifest
+
+
+def verify_esr010_freeze_before_test(
+    repo_dir: Path,
+    results_rel_dir: str = ESR010_SPEC.results_rel_dir,
+) -> dict[str, Any]:
+    return _verify_esr010_manifest_and_provenance(repo_dir, results_rel_dir, allow_active_lock=False)
 
 
 def run_esr010_discover(
@@ -1633,8 +1682,6 @@ def run_esr010_discover(
     batch_size: int = 24,
     results_rel_dir: str = ESR010_SPEC.results_rel_dir,
     spec: ExperimentSpec = ESR010_SPEC,
-    discovery_floor: float = DISCOVERY_FLOOR,
-    pair_clean_floor: float = SUCCESS_LOWER_BOUND,
 ) -> dict[str, Any]:
     out_dir = repo_dir / results_rel_dir
     info = git_info(repo_dir)
@@ -1685,12 +1732,25 @@ def run_esr010_discover(
             "passed": smoke_passed,
         }
         atomic_write_text(out_dir / "smoke.json", json.dumps(smoke_report, indent=2) + "\n")
-        if not turn1_all_valid:
-            raise RuntimeError(f"Smoke Turn-1 greedy digit check failed: {turn1_table}")
         if not hook_checks["passed"]:
             raise RuntimeError(f"Smoke hook/suffix equivalence check failed: {hook_checks}")
-        if not smoke_mass_ok:
-            raise RuntimeError(f"Smoke probability mass gate failed: {smoke_mass!r} < {PROB_MASS_GATE}")
+        if not (turn1_all_valid and smoke_mass_ok):
+            stop_doc = {
+                "stage": "smoke_behavioral_stop",
+                "experiment_id": spec.experiment_id,
+                "protocol_version": spec.protocol_version,
+                "git": info,
+                "runtime": esr010_runtime_metadata(device, dtype, spec),
+                "turn1_all_valid": turn1_all_valid,
+                "turn1_table": turn1_table,
+                "smoke_mean_candidate_prob_mass": smoke_mass,
+                "required_prob_mass_gate": PROB_MASS_GATE,
+                "elapsed_seconds": time.perf_counter() - t0,
+            }
+            atomic_write_text(out_dir / "gate_failure.json", json.dumps(stop_doc, indent=2) + "\n")
+            raise RuntimeError(
+                f"Smoke behavioral stop latched (turn1_all_valid={turn1_all_valid}, smoke_mass={smoke_mass!r})"
+            )
 
         num_layers = len(get_decoder_layers(model))
         candidate_layers = tuple(range(num_layers - 1))
@@ -1701,7 +1761,7 @@ def run_esr010_discover(
         min_cell_acc = clean_summary["min_cell_clean_accuracy"]
         pair_clean_rate = clean_summary["pair_all_8_clean_rate"]
 
-        if not (min_cell_acc >= spec.clean_acc_gate and pair_clean_rate > pair_clean_floor):
+        if not (min_cell_acc >= MIN_CELL_CLEAN_GATE and pair_clean_rate > PAIR_ALL_8_CLEAN_FLOOR):
             write_all_layers_compressed_logits(
                 out_dir / "dev_clean_logits.jsonl.gz", dev_cases, clean_scores, {}
             )
@@ -1713,15 +1773,15 @@ def run_esr010_discover(
                 "runtime": esr010_runtime_metadata(device, dtype, spec),
                 "turn1_all_valid": turn1_all_valid,
                 "turn1_table": turn1_table,
-                "required_min_cell_clean_accuracy": spec.clean_acc_gate,
-                "required_pair_all_8_clean_floor_exclusive": pair_clean_floor,
+                "required_min_cell_clean_accuracy": MIN_CELL_CLEAN_GATE,
+                "required_pair_all_8_clean_floor_exclusive": PAIR_ALL_8_CLEAN_FLOOR,
                 "clean_summary": clean_summary,
                 "elapsed_seconds": time.perf_counter() - t0,
             }
             atomic_write_text(out_dir / "gate_failure.json", json.dumps(failure, indent=2) + "\n")
             raise RuntimeError(
-                f"Behavioral gate failed (min_cell_acc={min_cell_acc:.4f} vs >={spec.clean_acc_gate}, "
-                f"pair_all_8_clean_rate={pair_clean_rate:.4f} vs >{pair_clean_floor}); "
+                f"Behavioral gate failed (min_cell_acc={min_cell_acc:.4f} vs >={MIN_CELL_CLEAN_GATE}, "
+                f"pair_all_8_clean_rate={pair_clean_rate:.4f} vs >{PAIR_ALL_8_CLEAN_FLOOR}); "
                 f"cell accuracies={clean_summary['cell_clean_accuracies']}"
             )
 
@@ -1770,7 +1830,7 @@ def run_esr010_discover(
         )
         esr001.atomic_write_jsonl(out_dir / "dev_selected_layer_cases.jsonl", best_records)
 
-        skip_heldout = best_rate < discovery_floor
+        skip_heldout = best_rate < DISCOVERY_FLOOR
         manifest = {
             "experiment_id": spec.experiment_id,
             "protocol_version": spec.protocol_version,
@@ -1779,15 +1839,15 @@ def run_esr010_discover(
             "turn1_table": turn1_table,
             "behavioral_gate": {
                 "passed": True,
-                "required_min_cell_clean_accuracy": spec.clean_acc_gate,
-                "required_pair_all_8_clean_floor_exclusive": pair_clean_floor,
+                "required_min_cell_clean_accuracy": MIN_CELL_CLEAN_GATE,
+                "required_pair_all_8_clean_floor_exclusive": PAIR_ALL_8_CLEAN_FLOOR,
                 "turn1_all_valid": turn1_all_valid,
                 "clean_summary": clean_summary,
             },
             "discovery": {
                 "swept_layers": list(candidate_layers),
                 "excluded_final_layer": num_layers - 1,
-                "discovery_floor": discovery_floor,
+                "discovery_floor": DISCOVERY_FLOOR,
                 "selected_layer": best_layer,
                 "selected_layer_primary_rate": best_rate,
                 "heldout_skipped_below_discovery_floor": skip_heldout,
@@ -1815,22 +1875,9 @@ def run_esr010_heldout(
     batch_size: int = 24,
     results_rel_dir: str = ESR010_SPEC.results_rel_dir,
     spec: ExperimentSpec = ESR010_SPEC,
-    discovery_floor: float = DISCOVERY_FLOOR,
-    min_cell_gate: float = ESR010_SPEC.clean_acc_gate,
-    pair_clean_floor: float = SUCCESS_LOWER_BOUND,
-    expected_num_swept_layers: int = EXPECTED_SWEPT_LAYERS,
-    expected_hidden_size: int = EXPECTED_HIDDEN_SIZE,
 ) -> dict[str, Any]:
     out_dir = repo_dir / results_rel_dir
-    manifest = verify_esr010_freeze_before_test(
-        repo_dir,
-        results_rel_dir=results_rel_dir,
-        discovery_floor=discovery_floor,
-        min_cell_gate=min_cell_gate,
-        pair_clean_floor=pair_clean_floor,
-        expected_num_swept_layers=expected_num_swept_layers,
-        expected_hidden_size=expected_hidden_size,
-    )
+    verify_esr010_freeze_before_test(repo_dir, results_rel_dir=results_rel_dir)
     test_git = git_info(repo_dir)
 
     lock_path = out_dir / ".heldout_lock"
@@ -1842,8 +1889,10 @@ def run_esr010_heldout(
 
     staging_dir: Path | None = None
     try:
-        if (out_dir / "heldout").exists():
-            raise RuntimeError(f"Held-out output already exists in {out_dir}; held-out runs once")
+        # Re-verify full provenance & Git history while holding .heldout_lock
+        manifest = _verify_esr010_manifest_and_provenance(
+            repo_dir, results_rel_dir, allow_active_lock=True
+        )
         selected_layer = int(manifest["discovery"]["selected_layer"])
         turn1_table = manifest["turn1_table"]
         frozen_d_ref = {
